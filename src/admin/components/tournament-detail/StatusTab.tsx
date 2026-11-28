@@ -8,6 +8,7 @@ import { combineWriteResults, notifyWriteOutcome, notifyTournamentWrite, toFireb
 import { buildSingleEliminationSkeleton, fifthToEighthStageId, thirdPlaceStageId } from '@shared/utils/bracketSkeleton';
 import { resolveCompetitionRules } from '@shared/rules/competitionRules';
 import { retirementMatchFlags } from '@shared/rules/walkover';
+import { stageMatchesOf, usesFlow } from '@shared/rules/progression';
 import PdfDownloadButton from '@shared/components/PdfDownloadButton';
 import TieDecisionPanel from './TieDecisionPanel';
 import type { Match, MatchUpdate, Team, Player, MatchStatus, SetScore, ScoreHistoryEntry, Tournament } from '@shared/types';
@@ -178,8 +179,11 @@ export default function StatusTab({ tournament, matches, updateTournament, updat
     return map;
   }, [tournament.stages]);
 
+  // 다단계 흐름 대회: 다음 단계는 '단계 흐름' 탭·서버 트리거가 만든다(옛 본선 생성은 같은 경기를 또 만든다)
+  const flowMode = usesFlow(tournament);
+
   const handleAdvanceToFinals = async () => {
-    if (creatingFinalsRef.current) return;
+    if (creatingFinalsRef.current || flowMode) return;
     const finalsStageId = toArray(tournament.stages).find(s => s.type === 'finals')?.id || 'finals';
     // 이미 본선(또는 3/4위전) 경기가 있으면 다시 만들지 않는다: 링크된 대진 전체가 중복된다
     const existingFinals = matches.filter(m => m.stageId === finalsStageId || m.stageId === thirdPlaceStageId(finalsStageId) || m.stageId === fifthToEighthStageId(finalsStageId)).length;
@@ -475,7 +479,8 @@ export default function StatusTab({ tournament, matches, updateTournament, updat
         <div className="card space-y-4">
           <h3 className="text-xl font-bold text-yellow-400 text-center">{t('admin.tournamentDetail.statusTab.stageManagement')}</h3>
           {toArray(tournament.stages).map((stage) => {
-            const stageMatches = matches.filter(m =>
+            // 흐름 대회는 단계 경기만 센다(상위·하위 그룹 경기도 groupId가 있어 예선으로 세면 안 된다)
+            const stageMatches = flowMode ? stageMatchesOf({ id: stage.id, type: stage.type ?? '' }, matches) : matches.filter(m =>
               m.stageId === stage.id ||
               (stage.type === 'qualifying' && m.groupId) ||
               (stage.type === 'finals' && m.roundLabel)
@@ -501,7 +506,10 @@ export default function StatusTab({ tournament, matches, updateTournament, updat
                 <div className="w-full bg-gray-700 rounded h-2 mb-3">
                   <div className="bg-yellow-400 h-2 rounded" style={{ width: `${total > 0 ? (completed/total)*100 : 0}%` }} />
                 </div>
-                {allDone && stage.type === 'qualifying' && (
+                {allDone && stage.type === 'qualifying' && flowMode && (
+                  <p className="mt-3 text-sm text-gray-300">{t('admin.stageFlow.bracketTabHint')}</p>
+                )}
+                {allDone && stage.type === 'qualifying' && !flowMode && (
                   <div className="mt-3 space-y-2">
                     <p className="text-green-400 text-sm font-semibold">{t('admin.tournamentDetail.statusTab.qualifyingDone')}</p>
                     <TieDecisionPanel

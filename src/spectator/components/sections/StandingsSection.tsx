@@ -6,6 +6,8 @@ import { groupStageIdOf } from '@shared/utils/ranking';
 import GroupsTab from '../tournament/GroupsTab';
 import RankingTab from '../tournament/RankingTab';
 import { describeStandingsRules } from '../../utils/rulesSentence';
+import { flowStagesOf, usesFlow } from '@shared/rules/progression';
+import { describeFlowText } from '@shared/utils/flowText';
 
 export interface StandingsSectionProps {
   matches: Match[];
@@ -29,8 +31,19 @@ export default function StandingsSection({ matches, tournament, isFavorite, onSe
     return describeStandingsRules(rules, t, { hasGroups, kind: team ? 'team' : 'individual' });
   }, [tournament, groupMatches, hasGroups, team, t, rulesStageId]);
 
+  // 다단계 흐름: 누가 어느 단계로 가고 어느 단계가 몇 위를 정하는지 문장으로
+  const flowLines = useMemo(() => (usesFlow(tournament) ? describeFlowText(flowStagesOf(tournament), t) : []), [tournament, t]);
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
+      {flowLines.length > 0 && (
+        <section aria-labelledby="standings-flow-title" className="card">
+          <h3 id="standings-flow-title" style={{ fontSize: '1.125rem', fontWeight: 'bold', marginBottom: '0.25rem' }}>{t('spectator.stageFlow.title')}</h3>
+          <ul style={{ color: '#e5e7eb', listStyle: 'disc', paddingLeft: '1.25rem' }}>
+            {flowLines.map((line, i) => <li key={i}>{line}</li>)}
+          </ul>
+        </section>
+      )}
       <section aria-labelledby="standings-rules-title" className="card">
         <h3 id="standings-rules-title" style={{ fontSize: '1.125rem', fontWeight: 'bold', marginBottom: '0.25rem' }}>{t('spectator.standings.rulesTitle')}</h3>
         <p style={{ color: '#e5e7eb' }}>{rulesText}</p>

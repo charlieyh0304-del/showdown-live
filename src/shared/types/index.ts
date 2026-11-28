@@ -1,9 +1,11 @@
 import type { CompetitionRulesInput } from '../rules/competitionRules';
 import type { MatchClock } from '../rules/timeLimit';
 import type { RosterEntry, StaffEntry, TeamLineup } from '../rules/teamComposition';
+import type { FlowOverride, StageFlow } from '../rules/progression';
 
 export type { CompetitionRulesInput } from '../rules/competitionRules';
 export type { RosterEntry, StaffEntry, StaffRole, TeamLineup, VisualClass } from '../rules/teamComposition';
+export type { FlowGroup, FlowOverride, SourceRef, StageFlow } from '../rules/progression';
 
 // ===== 대회 유형 =====
 export type TournamentType = 'individual' | 'team' | 'randomTeamLeague';
@@ -104,6 +106,8 @@ export interface TournamentStage {
   advancedParticipantIds?: string[];
   /** 이 스테이지만의 규칙 덮어쓰기 (shared/rules/competitionRules.ts) */
   rules?: CompetitionRulesInput;
+  /** 다단계 흐름: 참가자 출처 매핑·생성 방식·정하는 순위 범위 (shared/rules/progression.ts, M1a) */
+  flow?: StageFlow;
   status: 'pending' | 'in_progress' | 'completed';
 }
 
@@ -158,7 +162,10 @@ export interface StageGroup {
 
 // ===== 시드 항목 =====
 export interface SeedEntry {
+  /** 시드 번호 (1부터) */
   position: number;
+  /** 시드 직접 배치: 1라운드 자리 번호(0부터). 없으면 표준 시드 위치 */
+  slot?: number;
   playerId?: string;
   teamId?: string;
   name: string;
@@ -238,6 +245,12 @@ export interface Tournament {
   randomTeamDraw?: RandomTeamDraw;
   /** false면 서버 진출 트리거를 쓰지 않는다 */
   autoAdvance?: boolean;
+  /** 흐름 자리 관리자 수정: [stageId][slotKey] (다시 풀어도 유지, shared/rules/progression.ts) */
+  flowOverrides?: Record<string, Record<string, FlowOverride>>;
+  /** 흐름 목적지(조/토너먼트) 경기 생성 표시: [stageId][destKey] = 시각 (중복 생성 방지) */
+  flowGenerated?: Record<string, Record<string, number>>;
+  /** 시드 추첨 seed (흐름 단계의 추첨 재현용) */
+  drawSeed?: string;
   createdAt: number;
   updatedAt: number;
 }
@@ -485,6 +498,10 @@ export interface Match {
   roundLabel?: string;
   player1Seed?: number;
   player2Seed?: number;
+  /** 흐름 단계 토너먼트 경기 키 (R1-M1, P3): 다음 단계가 승자/패자를 참조한다 */
+  matchKey?: string;
+  /** 부(division) 대비 (흐름 단계가 넘긴다) */
+  divisionId?: string;
   /** @deprecated 구 클라이언트 BYE 표시. 읽기만 한다(새 코드는 isBye를 쓴다). */
   bye?: boolean;
   /** 부전승(기권승·BYE). 점수는 규칙의 부전승 점수(기본 11:0 × 이겨야 하는 세트 수)로 기록된다. */

@@ -50,6 +50,8 @@ export interface MatchLike {
   bracketRound?: unknown;
   round?: unknown;
   bracketPosition?: unknown;
+  /** 흐름 단계 토너먼트 경기 키 (R1-M1, P3: shared/rules/progression.ts) */
+  matchKey?: unknown;
 }
 
 const str = (v: unknown): string => (typeof v === 'string' ? v : '');

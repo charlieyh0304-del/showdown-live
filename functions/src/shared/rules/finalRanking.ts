@@ -20,6 +20,7 @@ import { isObject, toList, type CompetitionRules, type TournamentLike } from './
 import { rankMatches } from './qualification';
 import { normalizeResult, resultContextFor, sideOf, type MatchLike, type ResultContext } from './standings';
 import { isRealParticipantId } from './walkover';
+import { createFlowContext, destinationsOf, refStageId, resolveFlowStage, stageMatchesOf, usesFlow, type FlowContext, type FlowStage } from './progression';
 
 export type PlacementBasis =
   | 'final'
@@ -29,7 +30,9 @@ export type PlacementBasis =
   | 'placement_league'
   | 'round'
   | 'qualifying_record'
-  | 'standings';
+  | 'standings'
+  /** 다단계 흐름: 그 단계의 순위표(조) 또는 대진 결과가 정한 순위 (M1a) */
+  | 'stage';
 
 export interface Placement {
   id: string;
@@ -268,9 +271,153 @@ export function qualifyingOrderFrom(matches: ReadonlyArray<MatchLike>, ctx: Resu
  * - 예선 성적순(qualifying_record)·대진 없는 리그 순위: 예선 스테이지 규칙(동률 기준·승점·부전승 집계)
  */
 export function finalPlacementsFor(matches: ReadonlyArray<MatchLike>, tournament: TournamentLike | null | undefined): Placement[] {
+  if (usesFlow(tournament)) return cap(flowPlacements(matches, tournament), resultContextFor(tournament).rules.finalRanking.rankingUpTo);
   const qual = toList<unknown>(tournament?.stages).filter(isObject).find(s => s.type === 'qualifying');
   const qualCtx = resultContextFor(tournament, 'standings', typeof qual?.id === 'string' ? qual.id : undefined);
   const ctx = resultContextFor(tournament);
   const hasBracket = matches.some(isMainBracket);
   return computeFinalPlacements({ matches, ctx: hasBracket ? ctx : qualCtx, qualifyingOrder: qualifyingOrderFrom(matches, qualCtx) });
+}
+
+// ===== 다단계 흐름의 최종 순위 (M1a) =====
+
+/** 단계 안의 순위 (1부터). 같은 값 = 공동. */
+interface LocalPlace { id: string; name: string; place: number; unresolved?: boolean }
+
+function hasRealSideM(m: MatchLike): boolean {
+  return isRealParticipantId(m.player1Id) || isRealParticipantId(m.player2Id) || isRealParticipantId(m.team1Id) || isRealParticipantId(m.team2Id);
+}
+
+function localPlacesOf(stage: FlowStage, ms: ReadonlyArray<MatchLike>, tournament: TournamentLike | null | undefined): LocalPlace[] {
+  const ctx = resultContextFor(tournament, 'standings', stage.id);
+  if (stage.flow?.generator === 'knockout') {
+    // 그 단계 대진만으로 결승 → 3/4위전 → 라운드 패자(공동). 순위 표시 제한은 대회 전체에서 한 번만 적용한다.
+    // 3/4위전 사용 여부는 대회 기본값이 아니라 이 단계 구조(flow.thirdPlace)가 정한다.
+    const rules = { ...ctx.rules, finalRanking: { ...ctx.rules.finalRanking, rankingUpTo: 0, thirdPlace: stage.flow.thirdPlace ? 'match' as const : 'joint' as const, fifthToEighth: 'joint' as const, lowerPlaces: 'joint' as const } };
+    return computeFinalPlacements({ matches: ms, ctx: { ...ctx, rules }, rules, qualifyingOrder: [] })
+      .map(p => ({ id: p.id, name: p.name, place: p.place, ...(p.unresolved ? { unresolved: true } : {}) }));
+  }
+  const byGroup = new Map<string, MatchLike[]>();
+  for (const m of ms) {
+    const g = str(m.groupId);
+    if (!byGroup.has(g)) byGroup.set(g, []);
+    byGroup.get(g)!.push(m);
+  }
+  if (byGroup.size <= 1) {
+    const ranking = rankMatches(ms, ctx, [...byGroup.keys()][0] ?? '');
+    return ranking.ranked.map(r => ({ id: r.row.id, name: r.row.name, place: r.rank, ...(r.tied ? { unresolved: true } : {}) }));
+  }
+  // 여러 조: 조 순위 → (record) 전체 기록(승점 → 세트 득실 → 점수 득실 → 득점) / (joint) 같은 조 순위끼리 공동
+  const rows: Array<{ id: string; name: string; groupRank: number; key: number[]; unresolved: boolean }> = [];
+  for (const [g, gms] of byGroup) {
+    for (const r of rankMatches(gms, ctx, g).ranked) {
+      rows.push({ id: r.row.id, name: r.row.name, groupRank: r.rank, key: [r.row.points, r.row.setsWon - r.row.setsLost, r.row.pointsFor - r.row.pointsAgainst, r.row.pointsFor], unresolved: r.tied });
+    }
+  }
+  const joint = stage.flow?.placesPolicy === 'joint';
+  const cmp = (a: typeof rows[number], b: typeof rows[number]) => {
+    if (a.groupRank !== b.groupRank) return a.groupRank - b.groupRank;
+    if (joint) return 0;
+    for (let i = 0; i < a.key.length; i++) if (a.key[i] !== b.key[i]) return b.key[i] - a.key[i];
+    return 0;
+  };
+  rows.sort(cmp);
+  const out: LocalPlace[] = [];
+  rows.forEach((r, i) => {
+    const place = i > 0 && cmp(rows[i - 1], r) === 0 ? out[i - 1].place : i + 1;
+    out.push({ id: r.id, name: r.name, place, ...(r.unresolved ? { unresolved: true } : {}) });
+  });
+  return out;
+}
+
+/**
+ * 토너먼트 단계가 끝났는가: 만들어진 경기(키 R{n}-M{k}, P3)가 모두 끝나야 한다. 아직 자리가 비어 있는
+ * 뒤 라운드·3/4위전도 센다(진출 반영 전이거나 autoAdvance가 꺼진 때). 다만 양쪽 다 부전승으로만 이어져
+ * 영영 채워지지 않을 경기(BYE 대 BYE에서만 오는 경기)는 뺀다.
+ */
+function knockoutStageDone(ms: ReadonlyArray<MatchLike>): boolean {
+  const byKey = new Map<string, MatchLike>();
+  for (const m of ms) if (str(m.matchKey)) byKey.set(str(m.matchKey), m);
+  if (byKey.size === 0) return ms.every(m => m.status === 'completed' || !hasRealSideM(m));
+  const memo = new Map<string, boolean>();
+  const roundOf = (key: string) => Number(/^R(\d+)-M\d+$/.exec(key)?.[1] ?? 0);
+  const maxRound = Math.max(0, ...[...byKey.keys()].map(roundOf));
+  /** 실제 참가자가 절대 오지 않는 경기 */
+  const dead = (key: string): boolean => {
+    if (memo.has(key)) return memo.get(key)!;
+    const m = byKey.get(key);
+    let out: boolean;
+    if (!m) out = true;
+    else if (hasRealSideM(m)) out = false;
+    else if (key === 'P3') {
+      // 3/4위전은 4강 패자가 온다. 4강이 부전승(또는 빈 경기)이면 그 패자는 없다.
+      const semis = [...byKey.keys()].filter(k => roundOf(k) === maxRound - 1 && maxRound > 1);
+      out = semis.length > 0 && semis.every(k => { const s = byKey.get(k)!; return s.status === 'completed' && (!!s.isBye || dead(k)); });
+    } else {
+      const mm = /^R(\d+)-M(\d+)$/.exec(key);
+      const r = Number(mm?.[1] ?? 0);
+      const k = Number(mm?.[2] ?? 0);
+      out = r <= 1 ? true : dead(`R${r - 1}-M${2 * k - 1}`) && dead(`R${r - 1}-M${2 * k}`);
+    }
+    memo.set(key, out);
+    return out;
+  };
+  return [...byKey.entries()].every(([key, m]) => m.status === 'completed' || dead(key));
+}
+
+/** 단계 경기의 실제 참가자 ID */
+function realEntrantIds(ms: ReadonlyArray<MatchLike>): Set<string> {
+  const ids = new Set<string>();
+  for (const m of ms) for (const v of [m.player1Id, m.player2Id, m.team1Id, m.team2Id]) if (isRealParticipantId(v)) ids.add(v as string);
+  return ids;
+}
+
+/**
+ * 다단계 흐름의 최종 순위: 순위 범위(flow.places)를 선언한 단계마다, 그 단계에서 다음 단계로 가지 않는
+ * 참가자에게 단계 안의 순위 순서로 범위의 앞에서부터 순위를 준다.
+ * - 단계 경기가 모두 끝나고, 그 단계를 참조하는 뒤 단계의 자리가 모두 풀린 뒤에만 정한다(아니면 미정).
+ * - 같은 단계 안 순위가 같으면 공동 순위, 동률 규칙으로 풀리지 않으면 unresolved.
+ */
+export function flowPlacements(matches: ReadonlyArray<MatchLike>, tournament: TournamentLike | null | undefined, ctxIn?: FlowContext): Placement[] {
+  const ctx = ctxIn ?? createFlowContext(tournament, matches);
+  const out: Placement[] = [];
+  const placed = new Set<string>();
+  for (const stage of ctx.stages) {
+    const range = stage.flow?.places;
+    if (!range) continue;
+    const ms = stageMatchesOf(stage, matches);
+    const playable = ms.filter(hasRealSideM);
+    if (playable.length === 0 || playable.some(m => m.status !== 'completed')) continue;
+    if (stage.flow?.generator === 'knockout' && !knockoutStageDone(ms)) continue;
+    // 뒤 단계가 데려간 참가자 (그 자리들이 모두 풀려야 한다)
+    const consumed = new Set<string>();
+    let undecided = false;
+    for (const later of ctx.stages) {
+      if (!later.flow || later.order < stage.order || later.id === stage.id) continue;
+      const refsHere = destinationsOf(later).some(d => d.refs.some(r => refStageId(r) === stage.id));
+      if (!refsHere) continue;
+      const res = resolveFlowStage(ctx, later.id);
+      for (const d of res.destinations) {
+        for (const s of d.slots) {
+          if (refStageId(s.ref) !== stage.id && !s.override) continue;
+          if (s.state.state === 'pending' || s.state.state === 'blocked') { if (refStageId(s.ref) === stage.id) undecided = true; continue; }
+          if (s.state.state === 'resolved') consumed.add(s.state.entrant.id);
+        }
+      }
+    }
+    if (undecided) continue;
+    const allLocal = localPlacesOf(stage, ms, tournament);
+    // 안전장치: 다음 단계로 가지 않는 참가자가 모두 단계 안 순위를 받아야 정한다(일부만 정해지면 잘못된 순위가 나온다)
+    const localIds = new Set(allLocal.map(p => p.id));
+    if (stage.flow?.generator === 'knockout' && [...realEntrantIds(ms)].some(id => !consumed.has(id) && !placed.has(id) && !localIds.has(id))) continue;
+    const local = allLocal.filter(p => !consumed.has(p.id) && !placed.has(p.id));
+    const counts = new Map<number, number>();
+    for (const p of local) counts.set(p.place, (counts.get(p.place) || 0) + 1);
+    for (const p of local) {
+      const better = local.filter(x => x.place < p.place).length;
+      out.push({ id: p.id, name: p.name, place: range.from + better, joint: (counts.get(p.place) || 0) > 1, basis: 'stage', ...(p.unresolved ? { unresolved: true } : {}) });
+      placed.add(p.id);
+    }
+  }
+  return out.sort((a, b) => a.place - b.place);
 }

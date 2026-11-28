@@ -2,6 +2,8 @@ import { useId, useMemo, useState, useRef } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { rememberFocusKey } from '@shared/utils/focusReturn';
+import type { TournamentLike } from '@shared/rules/competitionRules';
+import { flowGroupLabel } from '@shared/utils/flowText';
 import { searchPeople, type PersonEntry } from '../../utils/peopleSearch';
 import { playerPath, refereePath } from '../../utils/spectatorRoutes';
 
@@ -9,13 +11,15 @@ export interface PeopleSearchProps {
   people: ReadonlyArray<PersonEntry>;
   tournamentId: string;
   nameOf?: (name: string) => string;
+  /** 흐름 조 이름(상위 그룹 1조 …)을 찾는 데 쓴다 */
+  tournament?: TournamentLike | null;
 }
 
 /**
  * 선수·심판 찾기 (ARIA 1.2 콤보박스): 글자를 넣으면 목록이 열리고, 위아래 화살표로 고르고 Enter로 그 사람 화면으로 간다.
  * Esc는 목록을 닫고(다시 누르면 글자를 지운다). 한글 초성(ㄱㅊㅅ)으로도 찾는다. 결과 수는 polite로 알린다.
  */
-export default function PeopleSearch({ people, tournamentId, nameOf = n => n }: PeopleSearchProps) {
+export default function PeopleSearch({ people, tournamentId, nameOf = n => n, tournament }: PeopleSearchProps) {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const location = useLocation();
@@ -99,7 +103,7 @@ export default function PeopleSearch({ people, tournamentId, nameOf = n => n }: 
             style={{ padding: '0.625rem 0.75rem', minHeight: '48px', cursor: 'pointer', borderRadius: '0.375rem', backgroundColor: i === active ? 'var(--color-primary)' : 'transparent', color: i === active ? '#000' : '#fff' }}
           >
             <strong>{nameOf(p.name)}</strong>
-            <span>{`, ${kindLabel(p)}`}{p.groups.length > 0 ? `, ${p.groups.map(g => t('spectator.tournament.view.groupLabel', { id: g })).join(' ')}` : ''}</span>
+            <span>{`, ${kindLabel(p)}`}{p.groups.length > 0 ? `, ${p.groups.map(g => flowGroupLabel(tournament, g, t) ?? t('spectator.tournament.view.groupLabel', { id: g })).join(' ')}` : ''}</span>
           </li>
         ))}
       </ul>

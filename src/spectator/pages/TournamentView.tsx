@@ -165,7 +165,7 @@ export default function TournamentView() {
       {/* 의미 있는 사건 알림 (세트·경기 끝, 골든골). 점수 한 점마다 읽지 않는다. */}
       <p className="sr-only" role="status" aria-live="polite" aria-atomic="true">{liveMsg}</p>
 
-      <PeopleSearch people={people} tournamentId={id} nameOf={nameOf} />
+      <PeopleSearch people={people} tournamentId={id} nameOf={nameOf} tournament={tournament} />
 
       <nav aria-label={t('spectator.sections.menuLabel')} className="spectator-section-nav" style={{ marginBottom: '1rem' }}>
         <ul style={{ listStyle: 'none', display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(7rem, 1fr))', gap: '0.375rem', padding: 0 }}>

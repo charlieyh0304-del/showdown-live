@@ -5,6 +5,7 @@ import { combineWriteResults, notifyWriteOutcome, replaceStagesFor, type Matches
 import { buildFirstRoundSlots, buildSingleEliminationSkeleton, fifthToEighthMatchCount, nextPowerOfTwo, type FirstRoundSlot } from '@shared/utils/bracketSkeleton';
 import { byeSetsFactory, computeFinalsSeeding } from '@shared/utils/competition';
 import { resolveCompetitionRules } from '@shared/rules/competitionRules';
+import { usesFlow } from '@shared/rules/progression';
 import { marksFromQualification, splitQualificationTies } from '@shared/utils/ranking';
 import { isByeMatch } from '@shared/rules/walkover';
 import { findDuplicateSlot } from '@shared/rules/seeding';
@@ -60,6 +61,8 @@ export default function FinalsSection({
 
   if (tournament.status === 'completed') return null;
   if (tournament.type === 'randomTeamLeague') return null;
+  // 다단계 흐름 대회: 다음 단계는 '단계 흐름' 탭에서 만든다(같은 경기를 두 번 만들지 않게 옛 본선 생성은 숨긴다)
+  if (usesFlow(tournament)) return <p className="text-gray-300">{t('admin.stageFlow.bracketTabHint')}</p>;
 
   const finalsStage = toArray(tournament.stages).find(s => s.type === 'finals');
   if (!finalsStage) return null;

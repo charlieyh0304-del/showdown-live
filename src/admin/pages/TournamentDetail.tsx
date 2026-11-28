@@ -22,15 +22,17 @@ import ScheduleTab from '../components/tournament-detail/ScheduleTab';
 import StatusTab from '../components/tournament-detail/StatusTab';
 import RankingTab from '../components/tournament-detail/RankingTab';
 import RulesTab from '../components/tournament-detail/RulesTab';
+import StageFlowTab from '../components/tournament-detail/StageFlowTab';
 import AdvancementConflictsPanel from '../components/tournament-detail/AdvancementConflictsPanel';
 
 import type { Match } from '@shared/types';
 
-type TabKey = 'players' | 'bracket' | 'schedule' | 'status' | 'ranking' | 'rules';
+type TabKey = 'players' | 'bracket' | 'flow' | 'schedule' | 'status' | 'ranking' | 'rules';
 
 const TAB_KEYS: { key: TabKey; labelKey: string }[] = [
   { key: 'players', labelKey: 'admin.tournamentDetail.tabs.players' },
   { key: 'bracket', labelKey: 'admin.tournamentDetail.tabs.bracket' },
+  { key: 'flow', labelKey: 'admin.tournamentDetail.tabs.flow' },
   { key: 'schedule', labelKey: 'admin.tournamentDetail.tabs.schedule' },
   { key: 'status', labelKey: 'admin.tournamentDetail.tabs.status' },
   { key: 'ranking', labelKey: 'admin.tournamentDetail.tabs.ranking' },
@@ -452,6 +454,17 @@ export default function TournamentDetail() {
             referees={referees}
             courts={courts}
             isTeamType={isTeamType}
+          />
+        )}
+        {activeTab === 'flow' && (
+          <StageFlowTab
+            tournament={tournament}
+            matches={matches}
+            tournamentPlayers={tournamentPlayers}
+            teams={teams}
+            isTeamType={isTeamType}
+            setMatchesBulk={setMatchesBulk}
+            updateTournament={updateTournament}
           />
         )}
         {activeTab === 'schedule' && (

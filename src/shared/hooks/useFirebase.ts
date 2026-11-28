@@ -23,6 +23,20 @@ export function newMatchKey(tournamentId: string): string {
   return push(ref(database, `matches/${tournamentId}`)).key!;
 }
 
+/**
+ * 흐름 목적지(조/토너먼트) 경기 생성 표시를 잡는다 (M1a). 이미 있으면 false: 서버 진출 트리거나
+ * 다른 관리자 기기가 먼저 만들었다. 서버(functions/src/flow-store.ts)와 같은 경로·같은 규칙.
+ */
+export async function claimFlowGeneration(tournamentId: string, stageId: string, destKey: string, now: number): Promise<boolean> {
+  const res = await runTransaction(ref(database, `tournaments/${tournamentId}/flowGenerated/${stageId}/${destKey}`), cur => (cur ? undefined : now), { applyLocally: false });
+  return res.committed;
+}
+
+/** 생성 표시 되돌리기 (경기 쓰기 실패 시, 또는 경기를 모두 지운 뒤 다시 만들 때) */
+export async function releaseFlowGeneration(tournamentId: string, stageId: string, destKey: string): Promise<void> {
+  await remove(ref(database, `tournaments/${tournamentId}/flowGenerated/${stageId}/${destKey}`));
+}
+
 // ===== Write rate limiter =====
 // Prevents rapid writes from overwhelming Firebase (max 10 writes/sec per path)
 const writeTimestamps = new Map<string, number[]>();

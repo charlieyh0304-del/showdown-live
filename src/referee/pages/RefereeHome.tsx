@@ -2,7 +2,8 @@ import { useMemo, useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { useAuth } from '@shared/hooks/useAuth';
-import { useMatches } from '@shared/hooks/useFirebase';
+import { useMatches, useTournament } from '@shared/hooks/useFirebase';
+import { flowGroupLabel } from '@shared/utils/flowText';
 import { hasUndecidedParticipant } from '@shared/utils/bracketSkeleton';
 import type { Match, MatchStatus } from '@shared/types';
 
@@ -18,6 +19,8 @@ export default function RefereeHome() {
   const { session } = useAuth();
   const tournamentId = session?.tournamentId ?? null;
   const { matches, loading } = useMatches(tournamentId);
+  // 흐름 조 ID(기계가 만든 값)를 '상위 그룹 1조'처럼 읽을 수 있는 이름으로 바꾸는 데 쓴다
+  const { tournament } = useTournament(tournamentId);
 
   const [viewMode, setViewMode] = useState<'active' | 'completed'>('active');
   const [showOnlyMine, setShowOnlyMine] = useState(true);
@@ -219,7 +222,7 @@ export default function RefereeHome() {
                     )}
                     <span className="text-lg font-bold">{getMatchLabel(match)}</span>
                     {match.roundLabel && <span className="text-xs bg-gray-700 px-2 py-0.5 rounded">{match.roundLabel}</span>}
-                    {match.groupId && <span className="text-xs bg-blue-900 px-2 py-0.5 rounded">{match.groupId}{t('common.units.group')}</span>}
+                    {match.groupId && <span className="text-xs bg-blue-900 px-2 py-0.5 rounded">{flowGroupLabel(tournament, match.groupId, t) ?? `${match.groupId}${t('common.units.group')}`}</span>}
                   </div>
                   <span className={`px-3 py-1 rounded-full text-sm font-bold ${STATUS_COLORS[match.status]}`}>
                     {STATUS_LABELS[match.status]}

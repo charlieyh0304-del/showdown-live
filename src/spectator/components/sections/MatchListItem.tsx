@@ -33,7 +33,7 @@ export interface MatchListItemProps {
  */
 export default function MatchListItem({ row, tournamentId, slotLabel, tournament, perspectiveKey, showDate }: MatchListItemProps) {
   const { t } = useTranslation();
-  const stageLabel = useStageLabel();
+  const stageLabel = useStageLabel(tournament);
   const m = row.match;
   const s1 = slotLabel(m, 1);
   const s2 = slotLabel(m, 2);

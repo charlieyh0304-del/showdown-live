@@ -7,6 +7,7 @@ import { calculateGroupRanking, finalRankingRows, participantStats } from '@shar
 import MatchListItem, { type SlotLabelFn } from './MatchListItem';
 import { buildScheduleRows, groupProgress, matchesOfPlayer, matchesOfReferee, nextMatchRows } from '../../utils/spectatorData';
 import type { PersonEntry } from '../../utils/peopleSearch';
+import { flowGroupLabel } from '@shared/utils/flowText';
 import { divisionsOfPlayer, hasDivisionChoice, type Division } from '@shared/utils/divisions';
 
 interface CommonProps {
@@ -81,7 +82,7 @@ export function PlayerDetail({ person, playerKey, tournament, tournamentId, matc
           <span aria-hidden="true">{fav ? '★' : '☆'}</span>
         </button>
       </div>
-      {person && person.groups.length > 0 && <p style={{ color: '#d1d5db' }}>{person.groups.map(g => t('spectator.tournament.view.groupLabel', { id: g })).join(', ')}</p>}
+      {person && person.groups.length > 0 && <p style={{ color: '#d1d5db' }}>{person.groups.map(g => flowGroupLabel(tournament, g, t) ?? t('spectator.tournament.view.groupLabel', { id: g })).join(', ')}</p>}
 
       <dl className="card" style={{ marginTop: '0.75rem', display: 'grid', gridTemplateColumns: 'auto 1fr', gap: '0.375rem 1rem' }}>
         {playerDivisions.length > 0 && <>

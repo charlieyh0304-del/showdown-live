@@ -5,6 +5,8 @@ import { qualifierMarks } from '@shared/utils/ranking';
 import GroupRankingTable from './GroupRankingTable';
 import { useSlotLabel, type SlotLabel } from '@shared/hooks/useSlotLabel';
 import type { Match, Tournament } from '@shared/types';
+import { flowStagesOf, stageMatchesOf, usesFlow } from '@shared/rules/progression';
+import { flowGroupLabel } from '@shared/utils/flowText';
 
 export interface BracketTabProps {
   matches: Match[];
@@ -50,9 +52,12 @@ export default function BracketTab(props: BracketTabProps) {
   );
 }
 
-function BracketTabContent({ matches, tournamentType, onSelectPlayer }: BracketTabProps) {
+function BracketTabContent({ matches, tournamentType, onSelectPlayer, tournament }: BracketTabProps) {
   const { t } = useTranslation();
   const isTeam = tournamentType === 'team' || tournamentType === 'randomTeamLeague';
+  if (tournament && usesFlow(tournament) && matches.length > 0) {
+    return <FlowStagesView matches={matches} onSelectPlayer={onSelectPlayer} isTeam={isTeam} tournament={tournament} />;
+  }
   const hasGroups = matches.some(m => m.groupId);
   const hasFinalsMatches = matches.some(m =>
     !m.groupId && (m.stageId?.includes('finals') || m.roundLabel) &&
@@ -124,6 +129,47 @@ function BracketTabContent({ matches, tournamentType, onSelectPlayer }: BracketT
   }
 
   return <IndividualBracket matches={matches} onSelectPlayer={onSelectPlayer} />;
+}
+
+// ===== 다단계 흐름 (M1a): 단계마다 따로 (상위·하위 토너먼트가 한 대진표에 섞이지 않게) =====
+function FlowStagesView({ matches, onSelectPlayer, isTeam, tournament }: { matches: Match[]; onSelectPlayer: (name: string) => void; isTeam: boolean; tournament: Tournament }) {
+  const { t } = useTranslation();
+  const stages = flowStagesOf(tournament);
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '2rem' }}>
+      {stages.map(stage => {
+        const ms = stageMatchesOf(stage, matches);
+        if (ms.length === 0) return null;
+        const places = stage.flow?.places;
+        const isKo = stage.flow?.generator === 'knockout';
+        const main = ms.filter(m => m.stageId === stage.id);
+        const extra = ms.filter(m => m.stageId !== stage.id);
+        const groups = [...new Set(ms.map(m => m.groupId || ''))].filter(Boolean);
+        return (
+          <section key={stage.id} aria-labelledby={`flow-stage-${stage.id}`}>
+            <h2 id={`flow-stage-${stage.id}`} style={{ fontSize: '1.5rem', fontWeight: 'bold', marginBottom: '1rem', borderBottom: '2px solid rgba(255,255,255,0.2)', paddingBottom: '0.5rem', textAlign: 'center' }}>
+              {stage.name}{places ? ` · ${t('spectator.stageFlow.decides', { from: places.from, to: places.to })}` : ''}
+            </h2>
+            {isKo ? (
+              <>
+                <FinalsView matches={main} onSelectPlayer={onSelectPlayer} />
+                {extra.length > 0 && <RankingMatchesView matches={extra} onSelectPlayer={onSelectPlayer} />}
+              </>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+                {groups.map(gid => {
+                  const gName = stage.groups.find(g => g.id === gid)?.name ?? gid;
+                  return (
+                    <GroupRankingTable key={gid} matches={ms.filter(m => m.groupId === gid)} onSelectPlayer={onSelectPlayer} isTeam={isTeam} tournament={tournament} scope={gid} caption={t('common.stageFlow.text.group', { stage: stage.name, group: gName })} />
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        );
+      })}
+    </div>
+  );
 }
 
 // ===== Finals View =====
@@ -613,7 +659,7 @@ function GroupStageView({ matches, onSelectPlayer, isTeam = false }: { matches: 
       {groups.map(([groupId, groupMatches]) => (
         <div key={groupId} className="card">
           <h3 style={{ fontSize: '1.25rem', fontWeight: 'bold', color: '#facc15', marginBottom: '1rem', textAlign: 'center' }}>
-            {groupId === 'default' ? t('spectator.tournament.view.matchLabel') : t('spectator.tournament.view.groupLabel', { id: groupId })}
+            {groupId === 'default' ? t('spectator.tournament.view.matchLabel') : flowGroupLabel(tournament, groupId, t) ?? t('spectator.tournament.view.groupLabel', { id: groupId })}
           </h3>
 
           {/* 조별 순위표 */}

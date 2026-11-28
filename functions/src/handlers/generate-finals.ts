@@ -6,12 +6,15 @@
  */
 import { db } from "../db-helpers";
 import { planFinals, isPlanError, type FinalsPlanInput } from "../lib/finals-plan";
+import { usesFlow } from "../shared/rules/progression";
 
 export async function generateFinals(input: Record<string, unknown>): Promise<string> {
   const tid = input.tournamentId as string;
   const tourSnap = await db.ref(`tournaments/${tid}`).once("value");
   if (!tourSnap.exists()) return JSON.stringify({ error: "대회를 찾을 수 없습니다.", code: "not_found" });
   const tour = tourSnap.val() as Record<string, unknown>;
+  // 다단계 흐름 대회는 흐름 생성기(generate_next_stage)만 쓴다: 옛 본선 생성은 같은 진출자로 대진을 또 만든다
+  if (usesFlow(tour)) return JSON.stringify({ error: "다단계 흐름을 쓰는 대회입니다. generate_next_stage로 다음 단계를 만드세요.", code: "uses_flow" });
 
   const matchesSnap = await db.ref(`matches/${tid}`).once("value");
   if (!matchesSnap.exists()) return JSON.stringify({ error: "경기가 없습니다.", code: "no_qualifying" });

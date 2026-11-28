@@ -21,6 +21,7 @@ import { createTeamLeague } from "./handlers/create-team-league";
 import { createIndividualTournament } from "./handlers/create-individual-tournament";
 import { runFullSimulation } from "./handlers/run-full-simulation";
 import { setTeamRoster, submitLineup } from "./handlers/team-roster";
+import { defineStageFlow, generateNextStage, getStageFlow, overrideFlowSlot, setStageSeeds } from "./handlers/stage-flow";
 
 // ===== Tool Definitions for Claude =====
 
@@ -367,6 +368,61 @@ export const TOOL_DEFINITIONS: Tool[] = [
     },
   },
   */
+  {
+    name: "get_stage_flow",
+    description: "다단계 대회 흐름 조회: 단계 목록·조·진출 매핑(누가 어디로 가는지), 쉬운 문장 요약, 검증 오류/경고, 단계별 자리 풀이 상태(정해짐/대기/동률 차단), 단계가 정하는 순위 범위와 현재 최종 순위. 흐름을 바꾸거나 다음 단계를 만들기 전에 먼저 호출.",
+    input_schema: { type: "object" as const, properties: { tournamentId: { type: "string" } }, required: ["tournamentId"] },
+  },
+  {
+    name: "define_stage_flow",
+    description: "대회 단계 흐름 정의(어떤 방식이든 가능, '지원 안 됨' 없음). template 또는 stages 중 하나. template: european(예선 조 → 상위 그룹 1·2위/하위 그룹 3위 이하 → 각 그룹 1·2위 토너먼트 + 나머지 순위 그룹, 모든 참가자 최종 순위), placementTiers(조 상위 perGroup명 토너먼트 + 같은 순위끼리 순위 그룹: 3위 전원 → 9~12위 등), runnerUpPlayoff(조 1위 전원 + playoffRank위 중 상위 directBest명 직행 + 나머지는 결정전 1라운드 승자가 본선 남은 자리). 템플릿은 시작점이고 stages로 모든 자리를 다시 정할 수 있다. stages: [{id?, name, generator:'round_robin'|'knockout', role?:'main'|'playoff'|'classification', groups?:[{name, entrants:[ref...]}] (조별 리그 목적지 조마다 참조 목록), slots?:[ref...] (토너먼트 1라운드 자리 순서, [0]vs[1], [2]vs[3]..., 2의 거듭제곱, 빈 자리는 'BYE' = 부전승 11:0), rounds? (앞 라운드만: 결정전=1), thirdPlace?, places?:{from,to} (이 단계에서 다음 단계로 가지 않는 참가자가 받는 최종 순위 범위), placesPolicy?:'record'|'joint'}]. 예선(조 편성 단계)은 기존 단계 이름/ID로 참조한다. A조 1위 vs F조 2위처럼 이상한 대진도 slots에 그대로 적으면 된다. 참조(ref) 형식: {kind:'rank',stage:'예선',group:'A조',rank:1} = A조 1위 / {kind:'bestOfRank',stage:'예선',rank:2,index:1} = 2위 중 성적 1순위(조 간 비교, groups로 대상 조 제한 가능) / {kind:'match',stage:'2위 결정전',matchKey:'R1-M1',outcome:'winner'|'loser'} = 그 단계 토너먼트 경기 승자·패자(경기 키: R{라운드}-M{번호}, 3/4위전 P3) / {kind:'entrant',participantId} = 참가자 직접 / 'BYE' = 부전승 자리(토너먼트만). stage는 단계 이름 또는 ID. 검증 오류(중복 참조, 없는 조, 뒤 단계 참조, 대진 크기, 순위 범위 겹침)가 있으면 저장하지 않는다. 경기가 있는 단계는 바꾸지 않는다.",
+    input_schema: {
+      type: "object" as const,
+      properties: {
+        tournamentId: { type: "string" },
+        template: { type: "string", enum: ["european", "placementTiers", "runnerUpPlayoff"] },
+        perGroup: { type: "number", description: "placementTiers: 조당 토너먼트 진출 인원 (기본 2)" },
+        playoffRank: { type: "number", description: "runnerUpPlayoff: 결정전 대상 순위 (기본 2)" },
+        directBest: { type: "number", description: "runnerUpPlayoff: 그 순위 중 직행 인원" },
+        stages: { type: "array", items: { type: "object" }, description: "단계 목록 (위 설명)" },
+      },
+      required: ["tournamentId"],
+    },
+  },
+  {
+    name: "set_stage_seeds",
+    description: "탑시드 직접 지정. 예선 없는 토너먼트 단계: 시드 선수를 표준 시드 위치(1번 맨 위, 2번 아래쪽 반 ...)에, mode:'custom'이면 slot(1라운드 자리 번호, 1부터)에 그대로 놓고, 나머지는 저장된 추첨 seed로 섞는다(BYE는 상위 시드에게). 조별 리그 단계(groupCount): 시드 1 → 1조, 2 → 2조 ... 조 머리, 나머지 추첨. 같은 lotSeed면 같은 결과.",
+    input_schema: {
+      type: "object" as const,
+      properties: {
+        tournamentId: { type: "string" },
+        stageId: { type: "string", description: "단계 ID 또는 이름" },
+        seeds: { type: "array", items: { type: "object", properties: { participantId: { type: "string" }, name: { type: "string" }, seed: { type: "number" }, slot: { type: "number" } } } },
+        mode: { type: "string", enum: ["standard", "custom"] },
+        groupCount: { type: "number", description: "조별 단계로 조 머리 배정할 때 조 수" },
+        lotSeed: { type: "string", description: "추첨 seed (선택, 없으면 대회에 저장된 값 또는 새로 생성해 저장)" },
+      },
+      required: ["tournamentId", "stageId", "seeds"],
+    },
+  },
+  {
+    name: "generate_next_stage",
+    description: "다단계 흐름에서 지금 만들 수 있는 다음 단계 경기를 만든다(출처 조/경기가 끝난 목적지 조·토너먼트만, 조 단위 부분 생성). 동률이 진출을 막으면 만들지 않고 상태(blockingTies)를 돌려준다. 같은 조/토너먼트는 한 번만 만든다. stageId로 한 단계만. resetStaleMarkers:true면 생성 표시만 있고 경기가 없는 곳(생성 중 중단·경기를 지움)의 표시를 먼저 지우고 다시 만든다(관리자가 원할 때만).",
+    input_schema: { type: "object" as const, properties: { tournamentId: { type: "string" }, stageId: { type: "string" }, resetStaleMarkers: { type: "boolean" } }, required: ["tournamentId"] },
+  },
+  {
+    name: "override_flow_slot",
+    description: "흐름 자리 하나를 관리자가 직접 정한 참가자로 바꾼다(다시 계산해도 유지). slotKey(get_stage_flow의 slotKey) 또는 groupId+position(1부터)/토너먼트는 position. participantId/participantName, bye:true(비움), reset:true(규칙 결과로 되돌리기). 이미 경기를 만든 조/토너먼트는 바꾸지 않는다. 같은 단계에 같은 선수가 두 번 들어가면 거절.",
+    input_schema: {
+      type: "object" as const,
+      properties: {
+        tournamentId: { type: "string" }, stageId: { type: "string" }, slotKey: { type: "string" },
+        groupId: { type: "string" }, position: { type: "number" },
+        participantId: { type: "string" }, participantName: { type: "string" }, bye: { type: "boolean" }, reset: { type: "boolean" },
+      },
+      required: ["tournamentId", "stageId"],
+    },
+  },
   {
     name: "shift_schedule",
     description: "스케줄 일괄 시간 이동(분). 양수=뒤로, 음수=앞으로. courtId로 특정 코트만 가능. 자정 넘으면 날짜 자동 변경.",
@@ -824,6 +880,22 @@ export async function executeTool(
       case "generate_schedule":
         return await generateSchedule(input);
 
+
+      // --- 다단계 흐름 (M1a) ---
+      case "get_stage_flow":
+        return await getStageFlow(input);
+
+      case "define_stage_flow":
+        return await defineStageFlow(input);
+
+      case "set_stage_seeds":
+        return await setStageSeeds(input);
+
+      case "generate_next_stage":
+        return await generateNextStage(input);
+
+      case "override_flow_slot":
+        return await overrideFlowSlot(input);
 
       case "shift_schedule":
         return await shiftSchedule(input);

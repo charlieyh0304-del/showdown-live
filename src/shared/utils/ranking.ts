@@ -13,6 +13,7 @@ import { rankMatches, selectQualifiers, splitByGroup, type QualificationResult }
 import type { UnresolvedTie } from '../rules/tiebreak';
 import { isRealParticipantId } from '../rules/walkover';
 import { finalPlacementsFor } from '../rules/finalRanking';
+import { usesFlow } from '../rules/progression';
 import type { RankingResult } from '../rules/tiebreak';
 import type { CountPurpose } from '../rules/walkover';
 
@@ -117,6 +118,8 @@ export function marksFromQualification(result: QualificationResult, qualifyingMa
 export function qualifierMarks(matches: Match[], tournament?: Partial<RankingTournament> | null): Map<string, QualifierMark> {
   const qual = matches.filter(m => !!m.groupId);
   if (qual.length === 0) return new Map();
+  // 다단계 흐름 대회는 조마다 가는 곳이 다르다(상위·하위 그룹 등): '진출' 표시 대신 흐름 요약을 보여 준다
+  if (usesFlow(tournament)) return new Map();
   const result = selectQualifiers(qual, rankingContext(tournament, undefined, 'standings', groupStageIdOf(qual, tournament)));
   return marksFromQualification(result, qual);
 }

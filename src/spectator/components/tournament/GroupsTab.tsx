@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { qualifierMarks, type RankingTournament } from '@shared/utils/ranking';
 import type { Match } from '@shared/types';
 import GroupRankingTable from './GroupRankingTable';
+import { flowStagesOf, usesFlow } from '@shared/rules/progression';
 import { isPlayableMatch } from '../../utils/spectatorData';
 
 export interface GroupsTabProps {
@@ -29,6 +30,13 @@ export default function GroupsTab({ matches, onSelectPlayer, isTeam = false, isF
   }, [groupMatches]);
   // 진출 표시: 본선 생성기와 같은 진출자 선정(조당 인원 + 와일드카드 + 동률 규칙)
   const marks = useMemo(() => qualifierMarks(groupMatches, tournament), [groupMatches, tournament]);
+  // 다단계 흐름의 조는 "단계 이름 + 조 이름"으로 읽는다 (예: 상위 그룹 1조)
+  const flowGroupNames = useMemo(() => {
+    const m = new Map<string, string>();
+    if (!tournament || !usesFlow(tournament)) return m;
+    for (const s of flowStagesOf(tournament)) for (const g of s.groups) m.set(g.id, t('common.stageFlow.text.group', { stage: s.name, group: g.name }));
+    return m;
+  }, [tournament, t]);
 
   if (groups.length === 0) {
     return (
@@ -52,7 +60,8 @@ export default function GroupsTab({ matches, onSelectPlayer, isTeam = false, isF
         const inProgress = playable.filter(m => m.status === 'in_progress').length;
         // 조 경기가 다 끝나기 전 순위는 잠정이다 (진행 중 경기는 끝난 경기만으로 계산)
         const provisional = completed < playable.length;
-        const groupName = groupId === 'default' ? t('spectator.tournament.view.matchLabel') : t('spectator.tournament.view.groupLabel', { id: groupId });
+        const flowName = flowGroupNames.get(groupId);
+        const groupName = groupId === 'default' ? t('spectator.tournament.view.matchLabel') : flowName ?? t('spectator.tournament.view.groupLabel', { id: groupId });
         const status = provisional
           ? t('spectator.standings.provisional', { completed, total: playable.length })
           : t('spectator.standings.final');

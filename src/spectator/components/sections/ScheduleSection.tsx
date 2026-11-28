@@ -25,7 +25,7 @@ export default function ScheduleSection({ rows, tournament, tournamentId, slotLa
   const filter = filterFromParams(params);
   const options = useMemo(() => scheduleFilterOptions(rows), [rows]);
   const visible = useMemo(() => filterScheduleRows(rows, filter, favoriteIds), [rows, filter, favoriteIds]);
-  const stageLabel = useStageKeyLabel();
+  const stageLabel = useStageKeyLabel(tournament);
 
   const set = (patch: Partial<ScheduleFilter>) => setParams(filterToParams({ ...filter, ...patch }), { replace: true });
   const selectStyle = { width: '100%' } as const;
