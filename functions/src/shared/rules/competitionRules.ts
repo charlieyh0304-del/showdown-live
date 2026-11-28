@@ -22,6 +22,8 @@
  * 사본이 다르면 테스트가 실패한다). 다른 앱 코드를 import하지 않는다.
  */
 
+import { applyTeamCompositionLayer, DEFAULT_TEAM_COMPOSITION, type TeamCompositionRules } from './teamComposition';
+
 export type MatchKind = 'individual' | 'team';
 
 export interface ScoringRuleSet {
@@ -233,6 +235,8 @@ export interface CompetitionRules {
   qualification: QualificationRules;
   retirement: RetirementRules;
   schedule: ScheduleRules;
+  /** 단체전 운영 규칙: 명단 인원, 혼성·구성, 교체 (shared/rules/teamComposition.ts, M0h) */
+  teamComposition: TeamCompositionRules;
   /** IBSA 승인 대회. 승인 대회에서는 시간 제한 경기가 금지되므로 편집기가 경고한다(막지는 않는다). */
   ibsaSanctioned: boolean;
   tiebreakDecisions: Record<string, TiebreakDecision>;
@@ -252,6 +256,8 @@ export interface CompetitionRulesInput {
   qualification?: Partial<QualificationRules>;
   retirement?: Partial<RetirementRules>;
   schedule?: Partial<ScheduleRules>;
+  /** composition은 { visuallyImpaired: 0, sighted: 0 }으로 상위 값을 끈다 (Firebase는 null을 저장하지 못한다) */
+  teamComposition?: Partial<TeamCompositionRules>;
   ibsaSanctioned?: boolean;
   tiebreakDecisions?: Record<string, TiebreakDecision>;
 }
@@ -307,6 +313,7 @@ export const DEFAULT_COMPETITION_RULES: CompetitionRules = {
   qualification: { perGroup: 2, wildcards: 0, avoidSameGroupFirstRound: true },
   retirement: { mode: 'keep_played' },
   schedule: { minRestMinutes: 30 },
+  teamComposition: DEFAULT_TEAM_COMPOSITION,
   ibsaSanctioned: false,
   tiebreakDecisions: {},
 };
@@ -494,6 +501,7 @@ export function applyRulesLayer(base: CompetitionRules, layer: unknown): Competi
     qualification: { ...base.qualification },
     retirement: { ...base.retirement },
     schedule: { ...base.schedule },
+    teamComposition: { ...base.teamComposition },
     tiebreakDecisions: { ...base.tiebreakDecisions },
   };
   if (typeof layer.presetId === 'string') out.presetId = layer.presetId;
@@ -577,6 +585,9 @@ export function applyRulesLayer(base: CompetitionRules, layer: unknown): Competi
   if (isObject(layer.schedule)) {
     const rest = finiteNum(layer.schedule.minRestMinutes);
     if (rest !== undefined && rest >= 0) out.schedule.minRestMinutes = rest;
+  }
+  if (isObject(layer.teamComposition)) {
+    out.teamComposition = applyTeamCompositionLayer(out.teamComposition, layer.teamComposition);
   }
   if (isObject(layer.tiebreakDecisions)) {
     for (const [key, d] of Object.entries(layer.tiebreakDecisions)) {

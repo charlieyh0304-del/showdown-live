@@ -2,6 +2,7 @@ import { useParams, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { hasUndecidedParticipant } from '@shared/utils/bracketSkeleton';
 import { useTeamMatchScoring } from '../hooks/useTeamMatchScoring';
+import { playersOnCourtOf } from '@shared/rules/serve';
 import TimerModal from '../components/TimerModal';
 import ScoreHistoryView from '@shared/components/ScoreHistoryView';
 import TeamMatchCompletedView from '../components/TeamMatchCompletedView';
@@ -24,10 +25,10 @@ export default function TeamMatchScoring() {
     setSideChangeDismissed,
     showHistory, setShowHistory,
     showWarmup, setShowWarmup,
-    showSubstitution, setShowSubstitution,
+    showSubstitution,
     expandedSection, toggleSection,
     foulClassify, setFoulClassify,
-    subTeam, setSubTeam,
+    subTeam,
     subOutIndex, setSubOutIndex,
     subInIndex, setSubInIndex,
     team1Order, setTeam1Order,
@@ -43,8 +44,11 @@ export default function TeamMatchScoring() {
     handleIBSAScore, handleUndo, handleChangeServe,
     handleServeMiss, handleDeadBall, handleTimeout,
     handlePenalty, handleQuickFoul, handleClassifyFoul,
-    handleSubstitution, openSubstitution,
-    getTeamActivePlayers, getTeamReservePlayers, hasReserves,
+    handleSubstitution, openSubstitution, closeSubstitution, handleInjuryRetirement,
+    getTeamActivePlayers, getTeamReservePlayers,
+    getSubstitutionBlock, canOfferInjuryRetirement, getSubstitutionsLeft, substitutionReasons,
+    subReason, setSubReason, subError,
+    roster1, roster2, secretLineups, lineupIssuesFor, lineupErrors, confirmTeamOrder, handleTossWinner,
     sets, currentSet, currentSetIndex, setWins, rules, currentServe, serveCountVal, serverName, maxServes,
     history,
     t1TimeoutsUsed, t2TimeoutsUsed,
@@ -101,6 +105,15 @@ export default function TeamMatchScoring() {
         updateMatch={updateMatch}
         warmupTimer={warmupTimer}
         setShowWarmup={setShowWarmup}
+        announcement={announcement}
+        roster1={roster1}
+        roster2={roster2}
+        secretLineups={secretLineups}
+        playersOnCourt={playersOnCourtOf(rules)}
+        lineupIssuesFor={lineupIssuesFor}
+        lineupErrors={lineupErrors}
+        confirmTeamOrder={confirmTeamOrder}
+        handleTossWinner={handleTossWinner}
       />
     );
   }
@@ -177,76 +190,107 @@ export default function TeamMatchScoring() {
         />
       )}
 
-      {/* Substitution Modal */}
+      {/* Substitution Modal (M0h: 횟수·사유·혼성·자리 승계·재투입 금지, 교체 불가 시 부상 기권 제안) */}
       {showSubstitution && subTeam !== null && (() => {
         const active = getTeamActivePlayers(subTeam);
         const reserves = getTeamReservePlayers(subTeam);
         const subTeamName = subTeam === 1 ? team1Name : team2Name;
+        const block = getSubstitutionBlock(subTeam);
+        // 교체가 막혔거나, 고른 자리를 맡아 구성(혼성 등)을 맞출 교체 선수가 없으면 경기 포기를 제안한다
+        const offerRetire = canOfferInjuryRetirement(subTeam, subOutIndex);
         return (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onKeyDown={e => { if (e.key === 'Escape') { setShowSubstitution(false); setSubTeam(null); } }}>
-            <div className="bg-gray-800 rounded-xl p-6 w-full max-w-md space-y-4" role="dialog" aria-modal="true" aria-label={`${subTeamName} ${t('common.matchHistory.substitution')}`}>
-              <h2 className="text-xl font-bold text-indigo-300 text-center">
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onKeyDown={e => { if (e.key === 'Escape') closeSubstitution(); }}>
+            <div className="bg-gray-800 rounded-xl p-6 w-full max-w-md space-y-4 max-h-[90vh] overflow-y-auto" role="dialog" aria-modal="true" aria-labelledby="sub-dialog-title" aria-describedby="sub-dialog-help">
+              <h2 id="sub-dialog-title" className="text-xl font-bold text-indigo-300 text-center">
                 <span aria-hidden="true">🔄 </span>{subTeamName} {t('common.matchHistory.substitution')}
               </h2>
+              <p id="sub-dialog-help" className="text-sm text-gray-300">{t('referee.substitution.help', { left: getSubstitutionsLeft(subTeam) })}</p>
+              {subError && <p role="alert" className="text-red-200 bg-red-900/40 border border-red-500 rounded p-2 text-sm">{subError}</p>}
+              {/* 고른 자리를 맡을 수 있는 교체 선수가 없을 때 (항상 있는 live 영역에 내용을 넣어 읽힌다) */}
+              <p role="status" aria-live="polite" aria-atomic="true" className={!block && offerRetire && subOutIndex !== null ? 'text-yellow-200 text-sm' : 'sr-only'}>
+                {!block && offerRetire && subOutIndex !== null ? t('referee.substitution.noValidForSlot', { name: active.names[subOutIndex] ?? '' }) : ''}
+              </p>
 
-              <div>
-                <h3 className="text-sm font-bold text-gray-400 mb-2">{t('common.matchHistory.substitution')}</h3>
-                <div className="space-y-1">
-                  {active.names.map((name, i) => (
-                    <button
-                      key={active.ids[i] ?? i}
-                      className={`w-full text-left px-3 py-2 rounded text-sm ${
-                        subOutIndex === i
-                          ? 'bg-red-700 text-white'
-                          : 'bg-gray-700 text-gray-200 hover:bg-gray-600'
-                      }`}
-                      onClick={() => setSubOutIndex(i)}
-                      aria-pressed={subOutIndex === i}
-                      aria-label={`${name}${subOutIndex === i ? ` (${t('common.accessibility.selected')})` : ''}`}
-                    >
-                      {name}
-                    </button>
-                  ))}
-                </div>
-              </div>
+              {!block && (
+                <>
+                  <fieldset>
+                    <legend className="text-sm font-bold text-gray-300 mb-2">{t('referee.substitution.outLegend')}</legend>
+                    <div className="space-y-1">
+                      {active.names.map((name, i) => (
+                        <button
+                          key={active.ids[i] ?? i}
+                          type="button"
+                          autoFocus={i === 0}
+                          className={`w-full text-left px-3 py-2 rounded text-sm ${subOutIndex === i ? 'bg-red-700 text-white' : 'bg-gray-700 text-gray-200 hover:bg-gray-600'}`}
+                          style={{ minHeight: '44px' }}
+                          onClick={() => setSubOutIndex(i)}
+                          aria-pressed={subOutIndex === i}
+                        >
+                          {t('referee.substitution.slotLabel', { pos: i + 1, name })}
+                        </button>
+                      ))}
+                    </div>
+                  </fieldset>
 
-              <div>
-                <h3 className="text-sm font-bold text-gray-400 mb-2">{t('common.matchHistory.substitution')}</h3>
-                <div className="space-y-1">
-                  {reserves.names.map((name, i) => (
-                    <button
-                      key={reserves.ids[i] ?? i}
-                      className={`w-full text-left px-3 py-2 rounded text-sm ${
-                        subInIndex === i
-                          ? 'bg-green-700 text-white'
-                          : 'bg-gray-700 text-gray-200 hover:bg-gray-600'
-                      }`}
-                      onClick={() => setSubInIndex(i)}
-                      aria-pressed={subInIndex === i}
-                      aria-label={`${name}${subInIndex === i ? ` (${t('common.accessibility.selected')})` : ''}`}
-                    >
-                      {name}
-                    </button>
-                  ))}
+                  <fieldset>
+                    <legend className="text-sm font-bold text-gray-300 mb-2">{t('referee.substitution.inLegend')}</legend>
+                    <div className="space-y-1">
+                      {reserves.names.map((name, i) => (
+                        <button
+                          key={reserves.ids[i] ?? i}
+                          type="button"
+                          className={`w-full text-left px-3 py-2 rounded text-sm ${subInIndex === i ? 'bg-green-700 text-white' : 'bg-gray-700 text-gray-200 hover:bg-gray-600'}`}
+                          style={{ minHeight: '44px' }}
+                          onClick={() => setSubInIndex(i)}
+                          aria-pressed={subInIndex === i}
+                        >
+                          {name}
+                        </button>
+                      ))}
+                    </div>
+                  </fieldset>
+
+                  <fieldset>
+                    <legend className="text-sm font-bold text-gray-300 mb-2">{t('referee.substitution.reasonLegend')}</legend>
+                    <div className="space-y-1">
+                      {substitutionReasons.map(r => (
+                        <label key={r} className="flex items-center gap-3 cursor-pointer" style={{ minHeight: '44px' }}>
+                          <input type="radio" name="sub-reason" className="w-5 h-5" value={r} checked={subReason === r} onChange={() => setSubReason(r)} />
+                          <span>{t(`referee.substitution.reasons.${r}`)}</span>
+                        </label>
+                      ))}
+                    </div>
+                  </fieldset>
+                </>
+              )}
+
+              {offerRetire && match.status === 'in_progress' && (
+                <div className="border-t border-gray-700 pt-3 space-y-2">
+                  <p className="text-sm text-yellow-200">{t('referee.substitution.retireHelp')}</p>
+                  <button type="button" className="btn w-full bg-red-800 hover:bg-red-700 text-white" onClick={() => handleInjuryRetirement(subTeam)}>
+                    {t('referee.substitution.retireButton', { team: subTeamName })}
+                  </button>
                 </div>
-              </div>
+              )}
 
               <div className="flex gap-3 pt-2">
                 <button
+                  type="button"
+                  autoFocus={!!block}
                   className="btn flex-1 bg-gray-600 hover:bg-gray-500 text-white"
-                  onClick={() => { setShowSubstitution(false); setSubTeam(null); }}
-                  aria-label={t('common.cancel')}
+                  onClick={closeSubstitution}
                 >
-                  {t('common.cancel')}
+                  {block ? t('common.close') : t('common.cancel')}
                 </button>
-                <button
-                  className="btn flex-1 bg-indigo-600 hover:bg-indigo-500 text-white"
-                  disabled={subOutIndex === null || subInIndex === null}
-                  onClick={handleSubstitution}
-                  aria-label={t('common.confirm')}
-                >
-                  {t('common.confirm')}
-                </button>
+                {!block && (
+                  <button
+                    type="button"
+                    className="btn flex-1 bg-indigo-600 hover:bg-indigo-500 text-white"
+                    onClick={handleSubstitution}
+                  >
+                    {t('common.confirm')}
+                  </button>
+                )}
               </div>
             </div>
           </div>
@@ -486,24 +530,20 @@ export default function TeamMatchScoring() {
                   </button>
                 </div>
               )}
-              {(hasReserves(1) || hasReserves(2)) && (
-                <div className="grid grid-cols-2 gap-2">
-                  {hasReserves(1) && (
-                    <button className="btn bg-indigo-700 hover:bg-indigo-600 text-white text-sm py-2 rounded" disabled={!!match.team1SubUsed}
-                      onClick={() => openSubstitution(1)}
-                      aria-label={`${team1Name} ${t('common.matchHistory.substitution')}`}>
-                      🔄 {team1Name} {t('common.matchHistory.substitution')}
+              {/* 선수 교체: 항상 보인다. 할 수 없으면 대화상자가 이유를 알려 주고, 부상이면 경기 포기를 제안한다 (M0h) */}
+              <div className="grid grid-cols-2 gap-2">
+                {([1, 2] as const).map(n => {
+                  const name = n === 1 ? team1Name : team2Name;
+                  const left = getSubstitutionsLeft(n);
+                  return (
+                    <button key={n} type="button" className="btn bg-indigo-700 hover:bg-indigo-600 text-white text-sm py-2 rounded"
+                      onClick={() => openSubstitution(n)}
+                      aria-label={t('referee.substitution.openAria', { team: name, left })}>
+                      <span aria-hidden="true">🔄 </span>{name} {t('common.matchHistory.substitution')} ({t('referee.substitution.left', { left })})
                     </button>
-                  )}
-                  {hasReserves(2) && (
-                    <button className="btn bg-indigo-700 hover:bg-indigo-600 text-white text-sm py-2 rounded" disabled={!!match.team2SubUsed}
-                      onClick={() => openSubstitution(2)}
-                      aria-label={`${team2Name} ${t('common.matchHistory.substitution')}`}>
-                      🔄 {team2Name} {t('common.matchHistory.substitution')}
-                    </button>
-                  )}
-                </div>
-              )}
+                  );
+                })}
+              </div>
               <div className="border-t border-gray-700 pt-3">
                 <div className="grid grid-cols-2 gap-2">
                   <button className="btn bg-gray-700 hover:bg-gray-600 text-gray-300 text-sm py-2" onClick={() => handleWalkover(1)} disabled={match.status !== 'in_progress' && match.status !== 'pending'}

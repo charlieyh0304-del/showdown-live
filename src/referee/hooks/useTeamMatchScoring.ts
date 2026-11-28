@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { formatTime } from '@shared/utils/locale';
-import { useMatch, useTournament } from '@shared/hooks/useFirebase';
+import { useMatch, useMatchLineups, useTeams, useTournament, useTournamentLocalPlayers } from '@shared/hooks/useFirebase';
 import {
   createEmptySet,
   createScoreHistoryEntry,
@@ -11,6 +11,7 @@ import {
 import {
   DEFAULT_TEAM_SCORING,
   isTimeDecidedSet,
+  resolveCompetitionRules,
   resolveMatchScoring,
   setWinnerByRules,
   setWinsByRules,
@@ -29,9 +30,28 @@ import { applyGoldenPoint, clockFrom, matchDecidedBy, startClock, stripTimeDecis
 import { useMatchClock } from './useMatchClock';
 import { clockAutoPauseReason, nextSetClockPatch, planGoldenCoinToss, planTimeExpiry, undoneSetClockPatch } from './timeLimitModel';
 import { serverNow } from '@shared/utils/serverTime';
-import type { ScoreActionType, ScoreHistoryEntry } from '@shared/types';
+import type { ScoreActionType, ScoreHistoryEntry, SubstitutionRecord } from '@shared/types';
+import {
+  revealedLineupOf,
+  rosterOf,
+  validateLineup,
+  type CompositionIssue,
+  type LineupSide,
+} from '@shared/rules/teamComposition';
+import { retirementMatchFlags } from '@shared/rules/walkover';
+import { declaredSubstitutes, hasExplicitTeamComposition, revealPatch, softenDefaultRuleIssues, startingOrder, type OrderState } from './lineupModel';
+import {
+  eligibleSubstitutes,
+  planSubstitution,
+  shouldOfferRetirement,
+  substitutionBlock,
+  substitutionReasonsFor,
+  substitutionsUsed,
+  type SubstitutionContext,
+  type SubstitutionReason,
+} from './substitutionModel';
 import { useCountdownTimer, playWarningBeep } from './useCountdownTimer';
-import { walkoverSetsFor } from '@shared/utils/competition';
+import { retirementSetsFor, walkoverSetsFor } from '@shared/utils/competition';
 import { useDoubleClickGuard } from './useDoubleClickGuard';
 import { useNavigationGuard } from '@shared/hooks/useNavigationGuard';
 import { useWhistle } from '@shared/hooks/useWhistle';
@@ -54,6 +74,19 @@ export function useTeamMatchScoring(
     () => (match ? resolveMatchScoring({ ...match, type: 'team' }, tournament) : DEFAULT_TEAM_SCORING),
     [match, tournament],
   );
+  // 단체전 운영 규칙 (M0h): 명단·혼성·교체. 스테이지 규칙까지 반영한다.
+  const compRules = useMemo(() => resolveCompetitionRules(tournament, match?.stageId).teamComposition, [tournament, match?.stageId]);
+  // 단체전 규칙을 직접 정하지 않은 대회(옛 대회 등)는 구성 오류를 경고로 낮춘다 (lineupModel.softenDefaultRuleIssues)
+  const compRulesExplicit = useMemo(() => hasExplicitTeamComposition(tournament, match?.stageId), [tournament, match?.stageId]);
+  const { teams } = useTeams(tournamentId ?? null);
+  const { players: tournamentPlayers } = useTournamentLocalPlayers(tournamentId ?? null);
+  // 비공개 출전 명단: 동전 던지기 전에만 읽는다 (공개 뒤에는 경기의 사본이 기준)
+  const lineupsVisible = match?.status === 'pending' && !match?.lineupRevealedAt;
+  const { lineups: secretLineups, loading: lineupsLoading } = useMatchLineups(lineupsVisible ? (tournamentId ?? null) : null, lineupsVisible ? (matchId ?? null) : null);
+  // 명단: 대회의 팀 노드(최신) → 경기에 복사된 팀 순서로 찾고, 옛 팀은 선수 정보로 성별·등급을 채운다
+  const roster1 = useMemo(() => rosterOf(teams.find(tm => tm.id === match?.team1Id) ?? match?.team1, tournamentPlayers), [teams, match?.team1Id, match?.team1, tournamentPlayers]);
+  const roster2 = useMemo(() => rosterOf(teams.find(tm => tm.id === match?.team2Id) ?? match?.team2, tournamentPlayers), [teams, match?.team2Id, match?.team2, tournamentPlayers]);
+  const rosterOfSide = useCallback((n: 1 | 2) => (n === 1 ? roster1 : roster2), [roster1, roster2]);
   const maxServes = servesPerTurnOf(rules, 'team');
   const playersOnCourt = playersOnCourtOf(rules);
   const serveRotation = useMemo(() => serveRotationOf(rules), [rules]);
@@ -73,6 +106,11 @@ export function useTeamMatchScoring(
   const [subTeam, setSubTeam] = useState<1 | 2 | null>(null);
   const [subOutIndex, setSubOutIndex] = useState<number | null>(null);
   const [subInIndex, setSubInIndex] = useState<number | null>(null);
+  const [subReason, setSubReason] = useState<SubstitutionReason | ''>('');
+  /** 교체 대화상자 안의 오류 (role=alert로 읽힌다) */
+  const [subError, setSubError] = useState('');
+  /** 출전 순서 확정 시 오류 요약 (초점을 받는다) */
+  const [lineupErrors, setLineupErrors] = useState<{ side: LineupSide; issue: CompositionIssue }[]>([]);
 
   const [team1Order, setTeam1Order] = useState<{ ids: string[]; names: string[] }>({ ids: [], names: [] });
   const [team2Order, setTeam2Order] = useState<{ ids: string[]; names: string[] }>({ ids: [], names: [] });
@@ -82,20 +120,94 @@ export function useTeamMatchScoring(
   const [courtChangeByLoser, setCourtChangeByLoser] = useState(false);
   const [pendingChoice, setPendingChoice] = useState<'serve' | 'receive' | null>(null);
 
-  // Initialize team order from match data
+  const team1Name = match?.team1Name ?? t('referee.home.team1Default');
+  const team2Name = match?.team2Name ?? t('referee.home.team2Default');
+
+  /** updateMatch 실패 시 화면 + aria-live 알림 (전맹 심판 지원) */
+  const notifyUpdateFailed = useCallback(() => {
+    const msg = t('referee.scoring.conflictError');
+    setLastAction(`⚠️ ${msg}`);
+    setAnnouncement(msg);
+  }, [t]);
+
+  // 동전 던지기에서 공개된 명단 (공개 뒤에는 이것이 기준이고 고칠 수 없다)
+  const revealed1 = useMemo(() => revealedLineupOf(match, 'team1'), [match]);
+  const revealed2 = useMemo(() => revealedLineupOf(match, 'team2'), [match]);
+  const lineupRevealed = !!match?.lineupRevealedAt;
+
+  // 출전 순서 초기값: 미리 낸 라인업이 있으면 그 순서, 없으면 명단 앞에서 코트 위 인원만큼 (라인업을 다 읽은 뒤 한 번)
   useEffect(() => {
-    if (match?.status === 'pending') {
-      const t1 = match.team1;
-      const t2 = match.team2;
-      const teamSize = playersOnCourt;
-      if (t1?.memberIds && team1Order.ids.length === 0) {
-        setTeam1Order({ ids: t1.memberIds.slice(0, teamSize), names: (t1.memberNames ?? []).slice(0, teamSize) });
-      }
-      if (t2?.memberIds && team2Order.ids.length === 0) {
-        setTeam2Order({ ids: t2.memberIds.slice(0, teamSize), names: (t2.memberNames ?? []).slice(0, teamSize) });
-      }
+    if (match?.status !== 'pending' || lineupsLoading || lineupRevealed) return;
+    if (team1Order.ids.length === 0 && roster1.length > 0) setTeam1Order(startingOrder(null, secretLineups.team1, roster1, playersOnCourt));
+    if (team2Order.ids.length === 0 && roster2.length > 0) setTeam2Order(startingOrder(null, secretLineups.team2, roster2, playersOnCourt));
+  }, [match?.status, lineupsLoading, lineupRevealed, secretLineups, roster1, roster2, playersOnCourt, team1Order.ids.length, team2Order.ids.length]);
+
+  // 공개 뒤(새로 고침·기기 고장·다른 심판 기기): 공개된 순서로 고정하고, 순서 단계를 건너뛰어 동전 던지기 결과 입력으로 간다
+  useEffect(() => {
+    if (match?.status !== 'pending' || !lineupRevealed) return;
+    const sync = (cur: OrderState, next: OrderState): OrderState => cur.ids.join(',') === next.ids.join(',') ? cur : next;
+    if (revealed1) setTeam1Order(cur => sync(cur, startingOrder(revealed1, null, roster1, playersOnCourt)));
+    if (revealed2) setTeam2Order(cur => sync(cur, startingOrder(revealed2, null, roster2, playersOnCourt)));
+    setCoinTossStep(step => (step === 'team_order' ? 'toss' : step));
+  }, [match?.status, lineupRevealed, revealed1, revealed2, roster1, roster2, playersOnCourt]);
+
+  /** 출전 순서 검사 (대회 규칙의 인원·혼성·구성) */
+  const lineupIssuesFor = useCallback((side: LineupSide): CompositionIssue[] => {
+    const order = side === 'team1' ? team1Order : team2Order;
+    const roster = side === 'team1' ? roster1 : roster2;
+    if (roster.length === 0) return []; // 명단이 없는 옛 경기: 검사할 수 없다
+    const lineup = secretLineups[side];
+    // 교체 선수 인원은 낸 라인업에 적은 선수만 검사한다 (자동으로 채운 벤치는 빼서 큰 옛 명단이 막히지 않게)
+    const issues = validateLineup({ order: order.ids, captainId: lineup?.captainId, substituteIds: declaredSubstitutes(lineup, order.ids) }, roster, compRules, playersOnCourt);
+    return softenDefaultRuleIssues(issues, compRulesExplicit);
+  }, [team1Order, team2Order, roster1, roster2, secretLineups, compRules, compRulesExplicit, playersOnCourt]);
+
+  /**
+   * 출전 순서 확정: 오류가 있으면 확정하지 않고 오류 목록을 돌려준다(화면이 오류 요약에 초점을 옮긴다).
+   * 경고(성별·등급을 몰라 검사 못 함)만 있으면 확인을 받는다.
+   */
+  const confirmTeamOrder = useCallback(async (): Promise<boolean> => {
+    const all = (['team1', 'team2'] as const).flatMap(side => lineupIssuesFor(side).map(issue => ({ side, issue })));
+    const errors = all.filter(x => x.issue.severity === 'error');
+    setLineupErrors(errors);
+    if (errors.length > 0) {
+      const msg = t('referee.lineup.errorsAnnounce', { count: errors.length });
+      setAnnouncement(msg);
+      return false;
     }
-  }, [match?.status, match?.team1?.memberIds, match?.team2?.memberIds, playersOnCourt]);
+    const warnings = all.filter(x => x.issue.severity === 'warning');
+    if (warnings.length > 0) {
+      const text = warnings.map(w => `${w.side === 'team1' ? team1Name : team2Name}: ${t(`common.teamComposition.issues.${w.issue.code}`, w.issue.params ?? {})}`).join('\n');
+      if (!await showConfirm({ message: `${t('referee.lineup.warningsConfirm')}\n${text}` })) return false;
+    }
+    setCoinTossStep('toss');
+    return true;
+  }, [lineupIssuesFor, t, team1Name, team2Name]);
+
+  /**
+   * 동전 던지기 승자 결정: 두 팀 출전 명단을 경기에 공개한다(관중 화면에도 보인다). 승자는 상대 순서를 보고 서브/리시브를 고른다.
+   * 이미 공개했으면 다시 쓰지 않는다.
+   */
+  const handleTossWinner = useCallback(async (winner: 'team1' | 'team2') => {
+    if (!match) return;
+    initAudio();
+    if (!match.lineupRevealedAt && (team1Order.ids.length > 0 || team2Order.ids.length > 0)) {
+      const patch = revealPatch({
+        team1: { order: team1Order, lineup: secretLineups.team1, roster: roster1 },
+        team2: { order: team2Order, lineup: secretLineups.team2, roster: roster2 },
+      }, Date.now());
+      const ok = await updateMatch(patch);
+      if (!ok) { notifyUpdateFailed(); return; }
+      const msg = t('referee.lineup.revealed', {
+        team1: team1Name, order1: patch.team1Lineup.names.join(', '),
+        team2: team2Name, order2: patch.team2Lineup.names.join(', '),
+      });
+      setAnnouncement(msg);
+      setLastAction(msg);
+    }
+    setTossWinner(winner);
+    setCoinTossStep('choice');
+  }, [match, initAudio, team1Order, team2Order, secretLineups, roster1, roster2, updateMatch, notifyUpdateFailed, t, team1Name, team2Name]);
 
   const showSideChange = !!(match?.sideChangeStartTime) && !sideChangeDismissed;
 
@@ -158,15 +270,7 @@ export function useTeamMatchScoring(
   // 세션 복구용 localStorage — shared hook
   useActiveMatchRecovery(match?.status, tournamentId, matchId);
 
-  /** updateMatch 실패 시 시각 + 음성 알림 (전맹 심판 지원) */
-  const notifyUpdateFailed = useCallback(() => {
-    const msg = t('referee.scoring.conflictError');
-    setLastAction(`⚠️ ${msg}`);
-    setAnnouncement(msg);
-  }, [t]);
 
-  const team1Name = match?.team1Name ?? t('referee.home.team1Default');
-  const team2Name = match?.team2Name ?? t('referee.home.team2Default');
 
   const handleStartMatch = useCallback(async (tossWinnerVal: 'team1' | 'team2', choice: 'serve' | 'receive') => {
     if (!match) return;
@@ -222,8 +326,15 @@ export function useTeamMatchScoring(
 
     const t1 = match.team1;
     const t2 = match.team2;
-    const t1Order = team1Order.ids.length > 0 ? team1Order.ids : (t1?.memberIds || []);
-    const t2Order = team2Order.ids.length > 0 ? team2Order.ids : (t2?.memberIds || []);
+    // 공개된 명단이 있으면 그 순서로 시작한다 (공개된 순서와 경기 순서가 달라지지 않게)
+    const rev1 = revealedLineupOf(match, 'team1');
+    const rev2 = revealedLineupOf(match, 'team2');
+    const o1 = rev1 ? { ids: rev1.order, names: rev1.names } : team1Order;
+    const o2 = rev2 ? { ids: rev2.order, names: rev2.names } : team2Order;
+    const t1Order = o1.ids.length > 0 ? o1.ids : (t1?.memberIds || []).slice(0, playersOnCourt);
+    const t2Order = o2.ids.length > 0 ? o2.ids : (t2?.memberIds || []).slice(0, playersOnCourt);
+    const t1Names = o1.ids.length > 0 ? o1.names : (t1?.memberNames || []).slice(0, playersOnCourt);
+    const t2Names = o2.ids.length > 0 ? o2.names : (t2?.memberNames || []).slice(0, playersOnCourt);
 
     const startNow = new Date();
     const actualTime = `${String(startNow.getHours()).padStart(2, '0')}:${String(startNow.getMinutes()).padStart(2, '0')}`;
@@ -244,6 +355,11 @@ export function useTeamMatchScoring(
       courtChangeByLoser,
       team1PlayerOrder: t1Order,
       team2PlayerOrder: t2Order,
+      // 코트 위 선수 = 서브 순서 (교체는 이 목록의 자리를 바꾼다, M0h)
+      team1ActivePlayerIds: t1Order,
+      team1ActivePlayerNames: t1Names,
+      team2ActivePlayerIds: t2Order,
+      team2ActivePlayerNames: t2Names,
       team1CurrentPlayerIndex: 0,
       team2CurrentPlayerIndex: 0,
       actualStartTime: actualTime,
@@ -253,7 +369,7 @@ export function useTeamMatchScoring(
       throw new Error(t('referee.scoring.conflictError'));
     }
     longWhistle();
-  }, [match, updateMatch, courtChangeByLoser, t, longWhistle, team1Order.ids, team2Order.ids]);
+  }, [match, updateMatch, courtChangeByLoser, t, longWhistle, team1Order, team2Order, playersOnCourt]);
 
   const handleWarmup = useCallback(() => {
     if (!match || match.warmupUsed) return;
@@ -844,90 +960,135 @@ export function useTeamMatchScoring(
     setFoulClassify(null);
   }, [match, updateMatch]);
 
-  const teamSize = playersOnCourt;
+  // ===== 선수 교체 (M0h: 횟수·사유·혼성·자리 승계·재투입 금지) =====
 
+  /** 지금 코트 위 선수 (서브 순서). 코트 위 목록 → 경기의 서브 순서 → 경기에 복사된 팀 멤버 앞에서 코트 위 인원만큼 */
   const getTeamActivePlayers = useCallback((teamNum: 1 | 2) => {
     if (!match) return { ids: [] as string[], names: [] as string[] };
-    const team = teamNum === 1 ? match.team1 : match.team2;
+    const roster = rosterOfSide(teamNum);
+    const order = teamNum === 1 ? match.team1PlayerOrder : match.team2PlayerOrder;
     const activeIds = teamNum === 1 ? match.team1ActivePlayerIds : match.team2ActivePlayerIds;
     const activeNames = teamNum === 1 ? match.team1ActivePlayerNames : match.team2ActivePlayerNames;
-    if (activeIds && activeNames) {
-      return { ids: activeIds, names: activeNames };
-    }
-    const allIds = team?.memberIds ?? [];
-    const allNames = team?.memberNames ?? [];
-    return {
-      ids: allIds.slice(0, teamSize),
-      names: allNames.slice(0, teamSize),
+    const team = teamNum === 1 ? match.team1 : match.team2;
+    // 코트 위 목록을 먼저 본다: 옛 경기는 교체 때 이 목록만 바꿨다(새 경기는 서브 순서와 같게 쓴다)
+    const source = activeIds && activeIds.length > 0 ? activeIds : order && order.length > 0 ? order : (team?.memberIds ?? []);
+    const ids = source.slice(0, playersOnCourt);
+    const nameOf = (id: string): string => {
+      const fromRoster = roster.find(r => r.playerId === id)?.name;
+      if (fromRoster) return fromRoster;
+      const ai = activeIds?.indexOf(id) ?? -1;
+      if (ai >= 0 && activeNames?.[ai]) return activeNames[ai];
+      const mi = (team?.memberIds ?? []).indexOf(id);
+      return (mi >= 0 && team?.memberNames?.[mi]) || id;
     };
-  }, [match, teamSize]);
+    return { ids, names: ids.map(nameOf) };
+  }, [match, rosterOfSide, playersOnCourt]);
+
+  /** 교체 판단에 쓰는 문맥 (규칙, 명단, 코트 위, 공개된 라인업의 교체 선수, 교체 기록) */
+  const substitutionContext = useCallback((teamNum: 1 | 2): SubstitutionContext => {
+    const roster = rosterOfSide(teamNum);
+    const active = getTeamActivePlayers(teamNum);
+    const lineup = teamNum === 1 ? match?.team1Lineup : match?.team2Lineup;
+    const records = ((teamNum === 1 ? match?.team1Substitutions : match?.team2Substitutions) ?? []) as SubstitutionRecord[];
+    // 명단을 못 읽은 옛 경기: 경기에 복사된 팀 멤버를 명단으로 본다
+    const team = teamNum === 1 ? match?.team1 : match?.team2;
+    return {
+      rules: compRules,
+      roster: roster.length > 0 ? roster : rosterOf(team),
+      order: active.ids,
+      lineupSubstitutes: lineup?.substituteIds && lineup.substituteIds.length > 0 ? lineup.substituteIds : null,
+      records,
+      legacyUsed: teamNum === 1 ? !!match?.team1SubUsed : !!match?.team2SubUsed,
+      softComposition: !compRulesExplicit,
+    };
+  }, [match, rosterOfSide, getTeamActivePlayers, compRules, compRulesExplicit]);
 
   const getTeamReservePlayers = useCallback((teamNum: 1 | 2) => {
-    if (!match) return { ids: [] as string[], names: [] as string[] };
-    const team = teamNum === 1 ? match.team1 : match.team2;
-    const activeIds = teamNum === 1 ? match.team1ActivePlayerIds : match.team2ActivePlayerIds;
-    const allIds = team?.memberIds ?? [];
-    const allNames = team?.memberNames ?? [];
-    if (activeIds) {
-      const reserveIds: string[] = [];
-      const reserveNames: string[] = [];
-      allIds.forEach((id, i) => {
-        if (!activeIds.includes(id)) {
-          reserveIds.push(id);
-          reserveNames.push(allNames[i] ?? id);
-        }
-      });
-      return { ids: reserveIds, names: reserveNames };
-    }
-    return {
-      ids: allIds.slice(teamSize),
-      names: allNames.slice(teamSize),
-    };
-  }, [match, teamSize]);
+    const eligible = eligibleSubstitutes(substitutionContext(teamNum));
+    return { ids: eligible.map(p => p.playerId), names: eligible.map(p => p.name) };
+  }, [substitutionContext]);
 
   const hasReserves = useCallback((teamNum: 1 | 2) => {
     return getTeamReservePlayers(teamNum).ids.length > 0;
   }, [getTeamReservePlayers]);
 
+  /** 교체할 수 없는 이유 (null = 가능) */
+  const getSubstitutionBlock = useCallback((teamNum: 1 | 2) => substitutionBlock(substitutionContext(teamNum)), [substitutionContext]);
+  /** 교체할 수 없을 때 부상이면 경기 포기를 제안하는가 */
+  const canOfferInjuryRetirement = useCallback((teamNum: 1 | 2, slot?: number | null) => shouldOfferRetirement(substitutionContext(teamNum), slot), [substitutionContext]);
+  const getSubstitutionsLeft = useCallback((teamNum: 1 | 2) => {
+    const ctx = substitutionContext(teamNum);
+    return Math.max(0, compRules.substitutionsPerMatch - substitutionsUsed(ctx.records, ctx.legacyUsed));
+  }, [substitutionContext, compRules.substitutionsPerMatch]);
+
   const openSubstitution = useCallback((teamNum: 1 | 2) => {
     setSubTeam(teamNum);
     setSubOutIndex(null);
     setSubInIndex(null);
+    setSubReason('');
+    setSubError('');
     setShowSubstitution(true);
+    const block = substitutionBlock(substitutionContext(teamNum));
+    if (block) {
+      const msg = t(`referee.substitution.blocked.${block}`);
+      setSubError(msg);
+      setAnnouncement(msg);
+    }
+  }, [substitutionContext, t]);
+
+  const closeSubstitution = useCallback(() => {
+    setShowSubstitution(false);
+    setSubTeam(null);
+    setSubOutIndex(null);
+    setSubInIndex(null);
+    setSubReason('');
+    setSubError('');
   }, []);
 
   const handleSubstitution = useCallback(async () => {
-    if (!match || subTeam === null || subOutIndex === null || subInIndex === null) return;
+    if (!match || subTeam === null) return;
+    if (match.status !== 'in_progress') return;
+    const fail = (msg: string) => { setSubError(msg); setAnnouncement(msg); };
+    if (subOutIndex === null || subInIndex === null) { fail(t('referee.substitution.selectBoth')); return; }
 
-    const active = getTeamActivePlayers(subTeam);
-    const reserves = getTeamReservePlayers(subTeam);
+    const ctx = substitutionContext(subTeam);
+    const reserves = eligibleSubstitutes(ctx);
+    const inId = reserves[subInIndex]?.playerId;
+    const indexKey = subTeam === 1 ? 'team1CurrentPlayerIndex' : 'team2CurrentPlayerIndex';
+    const plan = planSubstitution(ctx, {
+      slot: subOutIndex,
+      inId: inId ?? '',
+      reason: subReason,
+      set: (match.currentSet ?? 0) + 1,
+      time: Date.now(),
+      currentIndex: (match[indexKey] as number | undefined) ?? 0,
+    });
+    if (!plan.ok) {
+      const detail = plan.issues.map(i => t(`common.teamComposition.issues.${i.code}`, i.params ?? {})).join(' ');
+      const blocked = plan.code === 'limitReached' || plan.code === 'noSubstitute' || plan.code === 'notAllowed';
+      fail(`${t(blocked ? `referee.substitution.blocked.${plan.code}` : `referee.substitution.errors.${plan.code}`)}${detail ? ` ${detail}` : ''}`);
+      return;
+    }
+    if (plan.warnings.length > 0) {
+      const text = plan.warnings.map(i => t(`common.teamComposition.issues.${i.code}`, i.params ?? {})).join('\n');
+      if (!await showConfirm({ message: `${t('referee.lineup.warningsConfirm')}\n${text}` })) return;
+    }
 
-    const outId = active.ids[subOutIndex];
-    const outName = active.names[subOutIndex] ?? outId;
-    const inId = reserves.ids[subInIndex];
-    const inName = reserves.names[subInIndex] ?? inId;
-
-    const newActiveIds = [...active.ids];
-    const newActiveNames = [...active.names];
-    newActiveIds[subOutIndex] = inId;
-    newActiveNames[subOutIndex] = inName;
-
+    const { outName, inName } = plan.record;
     const t1Name = match.team1Name ?? t('referee.home.team1Default');
     const t2Name = match.team2Name ?? t('referee.home.team2Default');
     const currentServeVal = match.currentServe ?? 'player1';
     const serveCountVal = match.serveCount ?? 0;
     const serverNameVal = currentServeVal === 'player1' ? t1Name : t2Name;
     const cs = match.sets?.[match.currentSet ?? 0];
-    const scoreBefore = {
-      player1: cs?.player1Score ?? 0,
-      player2: cs?.player2Score ?? 0,
-    };
+    const scoreBefore = { player1: cs?.player1Score ?? 0, player2: cs?.player2Score ?? 0 };
+    const reasonLabel = t(`referee.substitution.reasons.${plan.record.reason}`);
 
     const historyEntry = createScoreHistoryEntry({
       scoringPlayer: subTeam === 1 ? t1Name : t2Name,
       actionPlayer: subTeam === 1 ? t1Name : t2Name,
       actionType: 'substitution',
-      actionLabel: `${t('common.matchHistory.substitution')}: ${outName} → ${inName}`,
+      actionLabel: `${t('common.matchHistory.substitution')}: ${outName} → ${inName} (${reasonLabel})`,
       points: 0,
       set: (match.currentSet ?? 0) + 1,
       server: serverNameVal,
@@ -936,33 +1097,78 @@ export function useTeamMatchScoring(
       scoreAfter: scoreBefore,
     });
 
-    const prevHistory: ScoreHistoryEntry[] = match.scoreHistory ?? [];
-    const newHistory = [historyEntry, ...prevHistory];
-
+    const records = [...ctx.records, plan.record];
+    const used = substitutionsUsed(records);
+    const k = subTeam === 1 ? 'team1' : 'team2';
     const update: Record<string, unknown> = {
-      scoreHistory: newHistory,
+      scoreHistory: [historyEntry, ...(match.scoreHistory ?? [])],
+      [`${k}Substitutions`]: records,
+      // 옛 화면 호환: 교체를 다 쓰면 true
+      [`${k}SubUsed`]: used >= compRules.substitutionsPerMatch,
+      // 교체 선수는 서브 순서의 자리를 이어받는다 (규칙 substituteKeepsSlot)
+      [`${k}PlayerOrder`]: plan.order,
+      [`${k}ActivePlayerIds`]: plan.order,
+      [`${k}ActivePlayerNames`]: plan.names,
+      [indexKey]: plan.currentIndex,
     };
 
-    if (subTeam === 1) {
-      update.team1SubUsed = true;
-      update.team1ActivePlayerIds = newActiveIds;
-      update.team1ActivePlayerNames = newActiveNames;
-    } else {
-      update.team2SubUsed = true;
-      update.team2ActivePlayerIds = newActiveIds;
-      update.team2ActivePlayerNames = newActiveNames;
-    }
-
-    await updateMatch(update);
+    const ok = await updateMatch(update);
+    if (!ok) { notifyUpdateFailed(); return; }
 
     const teamLabel = subTeam === 1 ? t1Name : t2Name;
-    setLastAction(`🔄 ${teamLabel} ${t('common.matchHistory.substitution')}: ${outName} → ${inName}`);
-    setAnnouncement(`${teamLabel} ${t('common.matchHistory.substitution')}. ${outName} → ${inName}`);
-    setShowSubstitution(false);
-    setSubTeam(null);
-    setSubOutIndex(null);
-    setSubInIndex(null);
-  }, [match, subTeam, subOutIndex, subInIndex, updateMatch, getTeamActivePlayers, getTeamReservePlayers, t]);
+    const msg = t('referee.substitution.done', { team: teamLabel, out: outName, in: inName, reason: reasonLabel, slot: plan.record.slot + 1 });
+    setLastAction(`🔄 ${msg}`);
+    setAnnouncement(msg);
+    closeSubstitution();
+  }, [match, subTeam, subOutIndex, subInIndex, subReason, substitutionContext, compRules.substitutionsPerMatch, updateMatch, notifyUpdateFailed, closeSubstitution, t]);
+
+  /**
+   * 교체할 수 없는 부상: 대회 규칙의 경기 포기(retirement.mode)로 기록한다 (확인을 받는다).
+   * 기권한 팀 = injuredTeam, 승자 = 상대 팀.
+   */
+  const handleInjuryRetirement = useCallback(async (injuredTeam: 1 | 2) => {
+    if (!match || match.status !== 'in_progress') return;
+    const t1n = match.team1Name ?? t('referee.home.team1Default');
+    const t2n = match.team2Name ?? t('referee.home.team2Default');
+    const retiringName = injuredTeam === 1 ? t1n : t2n;
+    const winnerName = injuredTeam === 1 ? t2n : t1n;
+    if (!await showConfirm({ message: t('referee.substitution.retireConfirm', { team: retiringName, winner: winnerName }), destructive: true })) return;
+    const winnerId = injuredTeam === 1 ? (match.team2Id ?? 'team2') : (match.team1Id ?? 'team1');
+    const retiringId = injuredTeam === 1 ? (match.team1Id ?? 'team1') : (match.team2Id ?? 'team2');
+    const reason = t('referee.substitution.retireReason');
+    const sets = retirementSetsFor({ ...match, type: 'team' }, tournament, injuredTeam, winnerId, retiringId);
+    const flags = retirementMatchFlags(resolveCompetitionRules(tournament, match.stageId), reason);
+    const cs = match.sets?.[match.currentSet ?? 0];
+    const score = { player1: cs?.player1Score ?? 0, player2: cs?.player2Score ?? 0 };
+    const entry = createScoreHistoryEntry({
+      scoringPlayer: winnerName,
+      actionPlayer: retiringName,
+      actionType: 'retired',
+      actionLabel: `${t('referee.substitution.retireLabel')}: ${retiringName} (${reason})`,
+      points: 0,
+      set: (match.currentSet ?? 0) + 1,
+      server: (match.currentServe ?? 'player1') === 'player1' ? t1n : t2n,
+      serveNumber: (match.serveCount ?? 0) + 1,
+      scoreBefore: score,
+      scoreAfter: score,
+    });
+    const ok = await updateMatch({
+      status: 'completed',
+      winnerId,
+      ...flags,
+      sets,
+      activeTimeout: null,
+      goldenGoalActive: null,
+      scoreHistory: [entry, ...(match.scoreHistory ?? [])],
+    });
+    if (!ok) { notifyUpdateFailed(); return; }
+    const msg = t('referee.substitution.retired', { team: retiringName, winner: winnerName });
+    setLastAction(msg);
+    setAnnouncement(msg);
+    closeSubstitution();
+    longWhistle();
+    if (tournamentId) autoBackupToLocal(tournamentId);
+  }, [match, tournament, updateMatch, notifyUpdateFailed, closeSubstitution, longWhistle, tournamentId, t]);
 
   useEffect(() => {
     if (match?.status !== 'in_progress') return;
@@ -1017,6 +1223,7 @@ export function useTeamMatchScoring(
     subTeam, setSubTeam,
     subOutIndex, setSubOutIndex,
     subInIndex, setSubInIndex,
+    subReason, setSubReason, subError,
     team1Order, setTeam1Order,
     team2Order, setTeam2Order,
     coinTossStep, setCoinTossStep,
@@ -1033,8 +1240,13 @@ export function useTeamMatchScoring(
     handleIBSAScore, handleUndo, handleChangeServe,
     handleServeMiss, handleDeadBall, handleTimeout,
     handlePenalty, handleQuickFoul, handleClassifyFoul,
-    handleSubstitution, openSubstitution,
+    handleSubstitution, openSubstitution, closeSubstitution, handleInjuryRetirement,
     getTeamActivePlayers, getTeamReservePlayers, hasReserves,
+    getSubstitutionBlock, canOfferInjuryRetirement, getSubstitutionsLeft,
+    substitutionReasons: substitutionReasonsFor(compRules),
+    // 출전 명단 (M0h)
+    roster1, roster2, compRules, secretLineups, lineupsLoading,
+    lineupIssuesFor, lineupErrors, confirmTeamOrder, handleTossWinner,
     // 경기 규칙 (resolveMatchScoring)
     rules,
     // derived

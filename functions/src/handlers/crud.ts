@@ -2,6 +2,8 @@
  * 단순 CRUD 핸들러 — courts, referees, players, teams
  */
 import { db, hashPinPBKDF2 } from "../db-helpers";
+import { cleanRosterEntry, staffOf } from "../shared/rules/teamComposition";
+import { rosterForLegacyMembers } from "../lib/team-ops";
 
 // ===== Courts =====
 export async function addCourt(name: string, location?: string): Promise<string> {
@@ -111,7 +113,21 @@ export async function addTeam(ttid: string, name: string, memberIds: string[], m
 }
 
 export async function updateTeam(tid: string, teamId: string, fields: Record<string, unknown>): Promise<string> {
-  await db.ref(`teams/${tid}/${teamId}`).update(fields);
+  // 옛 필드(memberIds/memberNames/coachName)만 바꾸면 새 명단(roster/staff)도 맞춘다 (M0h: 화면은 roster를 먼저 읽는다)
+  const out: Record<string, unknown> = { ...fields };
+  if (Array.isArray(fields.memberIds) && fields.roster === undefined) {
+    const snap = await db.ref(`teams/${tid}/${teamId}`).once("value");
+    const roster = rosterForLegacyMembers((snap.val() ?? {}) as Record<string, unknown>, fields.memberIds, fields.memberNames as unknown[] | undefined);
+    if (roster) out.roster = roster.map(cleanRosterEntry);
+  }
+  if (typeof fields.coachName === "string" && fields.staff === undefined) {
+    const snap = await db.ref(`teams/${tid}/${teamId}/staff`).once("value");
+    if (snap.exists()) {
+      const others = staffOf({ staff: snap.val() }).filter((s, i, all) => !(s.role === "coach" && all.findIndex(x => x.role === "coach") === i));
+      out.staff = fields.coachName ? [{ role: "coach", name: fields.coachName }, ...others] : others;
+    }
+  }
+  await db.ref(`teams/${tid}/${teamId}`).update(out);
   return JSON.stringify({ success: true, message: "팀 정보 수정 완료" });
 }
 

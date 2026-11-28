@@ -1,4 +1,5 @@
 import { useRef, useEffect, useState, useMemo } from 'react';
+import { TeamLineupsPanel } from '../components/sections/TeamLineups';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { useMatch, useTournament } from '@shared/hooks/useFirebase';
@@ -198,7 +199,11 @@ export default function LiveMatchView() {
       {match.type === 'individual' ? (
         <IndividualMatchDetail match={match} tournament={tournament} />
       ) : (
-        <TeamMatchDetail match={match} tournament={tournament} />
+        <>
+          <TeamMatchDetail match={match} tournament={tournament} />
+          {/* 동전 던지기 뒤 공개된 출전 명단·교체 (M0h) */}
+          <TeamLineupsPanel match={match} />
+        </>
       )}
 
       {/* 서브 정보 */}

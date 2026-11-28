@@ -25,6 +25,7 @@ vi.mock('../shared/hooks/useFirebase', () => ({
   useReferees: () => ({ referees: [{ id: 'r1', name: '최심판', role: 'main', createdAt: 0 }] }),
   useTournamentReferees: () => ({ assignments: { r1: { assignedMatchIds: ['m1'] } } }),
   useTournamentLocalPlayers: () => ({ players: [] }),
+  useTeams: () => ({ teams: [], loading: false }),
   useFavorites: () => ({ favoriteIds: [], favorites: [], isFavorite: () => false, toggleFavorite: () => [] }),
   getFavoriteEntries: () => [],
   setFavoriteEntry: () => [],

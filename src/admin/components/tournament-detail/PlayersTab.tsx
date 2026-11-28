@@ -6,6 +6,25 @@ import { makeSeed } from '@shared/rules/rng';
 import { showWarning } from '@shared/utils/toast';
 import { showConfirm } from '@shared/utils/confirm';
 import { notifyTournamentWrite } from '@shared/utils/dataWrites';
+import { resolveCompetitionRules } from '@shared/rules/competitionRules';
+import { primaryCoachName, rosterOf, teamRosterWrite, type RosterEntry, type StaffEntry } from '@shared/rules/teamComposition';
+import TeamRosterEditor, { type TeamRosterDraft } from './TeamRosterEditor';
+
+/** 팀 노드에 새 명단(roster/staff)과 옛 필드(memberIds/memberNames/coachName)를 함께 넣는다 */
+function withRoster(tm: Team, roster: RosterEntry[], staff: StaffEntry[]): Team {
+  const w = teamRosterWrite(roster, staff);
+  const { coachName: _c, coachId: _ci, ...rest } = tm;
+  void _c; void _ci;
+  return {
+    ...rest,
+    roster: w.roster,
+    staff: w.staff,
+    memberIds: w.memberIds,
+    memberNames: w.memberNames,
+    ...(w.coachName ? { coachName: w.coachName } : {}),
+    ...(w.coachId ? { coachId: w.coachId } : {}),
+  };
+}
 
 // Firebase can return arrays as objects with numeric keys; ensure we always get an array
 function toArray<T>(val: T[] | Record<string, T> | undefined | null): T[] {
@@ -108,7 +127,6 @@ function PlayersTab({ tournament, tournamentPlayers, globalPlayers, addTournamen
   const [seeds, setSeeds] = useState<SeedEntry[]>(toArray(tournament.seeds));
   const [editingTeamId, setEditingTeamId] = useState<string | null>(null);
   // 팀별 설정 편집용 로컬 state (Firebase 즉시 쓰기 대신 로컬에서 편집 후 저장)
-  const [editCoachName, setEditCoachName] = useState('');
   const [editMaxReserves, setEditMaxReserves] = useState<string>('');
   const [editGenderMale, setEditGenderMale] = useState<string>('');
   const [editGenderFemale, setEditGenderFemale] = useState<string>('');
@@ -117,28 +135,64 @@ function PlayersTab({ tournament, tournamentPlayers, globalPlayers, addTournamen
   const startEditing = useCallback((teamId: string) => {
     const team = teams.find(t => t.id === teamId);
     if (!team) return;
-    setEditCoachName(team.coachName ?? '');
     setEditMaxReserves(team.maxReserves != null ? String(team.maxReserves) : '');
     setEditGenderMale(team.genderRatio?.male != null ? String(team.genderRatio.male) : '');
     setEditGenderFemale(team.genderRatio?.female != null ? String(team.genderRatio.female) : '');
     setEditingTeamId(teamId);
   }, [teams]);
 
-  // 편집 저장
+  // 편집 중인 팀 명단의 저장하지 않은 변경 (TeamRosterEditor가 알려 준다)
+  const rosterDraftRef = useRef<{ teamId: string; draft: TeamRosterDraft } | null>(null);
+
+  /** 명단 편집기에서 새로 등록했지만 명단에 남지 않은 대회 선수를 지운다 (고아 선수 방지) */
+  const removeUnusedAdded = useCallback(async (addedIds: string[], keep: RosterEntry[]) => {
+    for (const id of addedIds) {
+      if (!keep.some(r => r.playerId === id)) await deleteTournamentPlayer(id);
+    }
+  }, [deleteTournamentPlayer]);
+
+  /**
+   * 편집을 닫거나 다른 팀으로 옮기기 전: 저장하지 않은 명단 변경이 있으면 확인을 받는다.
+   * 버리면 이번 편집에서 새로 등록한 선수도 지운다.
+   */
+  const confirmLeaveEditing = useCallback(async (): Promise<boolean> => {
+    const pending = rosterDraftRef.current;
+    if (!pending || pending.teamId !== editingTeamId) return true;
+    const team = teams.find(tm => tm.id === pending.teamId);
+    if (!await showConfirm({ message: t('admin.teamRoster.unsavedConfirm', { team: team?.name ?? '' }) })) return false;
+    rosterDraftRef.current = null;
+    await removeUnusedAdded(pending.draft.addedIds, team ? rosterOf(team) : []);
+    return true;
+  }, [editingTeamId, teams, removeUnusedAdded, t]);
+
+  // 편집 저장: 팀 설정과 함께 저장하지 않은 명단 변경도 저장한다 (한 번의 저장으로 아무것도 잃지 않게)
   const saveTeamSettings = useCallback(async () => {
     if (!editingTeamId) return;
     const male = editGenderMale === '' ? undefined : Number(editGenderMale);
     const female = editGenderFemale === '' ? undefined : Number(editGenderFemale);
     const newRatio = (male == null && female == null) ? undefined : { male: male ?? 0, female: female ?? 0 };
+    const pending = rosterDraftRef.current?.teamId === editingTeamId ? rosterDraftRef.current.draft : null;
     const updated = teams.map(t => t.id !== editingTeamId ? t : {
-      ...t,
-      coachName: editCoachName || undefined,
+      ...(pending ? withRoster(t, pending.roster, pending.staff) : t),
       maxReserves: editMaxReserves === '' ? undefined : Number(editMaxReserves),
       genderRatio: newRatio,
     });
     await setTeamsBulk(updated);
+    if (pending) {
+      rosterDraftRef.current = null;
+      await removeUnusedAdded(pending.addedIds, pending.roster);
+    }
     setEditingTeamId(null);
-  }, [editingTeamId, editCoachName, editMaxReserves, editGenderMale, editGenderFemale, teams, setTeamsBulk]);
+  }, [editingTeamId, editMaxReserves, editGenderMale, editGenderFemale, teams, setTeamsBulk, removeUnusedAdded]);
+  const teamRules = resolveCompetitionRules(tournament).teamComposition;
+
+  /** 팀 명단 저장 (M0h): 새 필드(roster/staff)와 옛 필드(memberIds/memberNames/coachName)를 함께 쓴다 */
+  const saveTeamRoster = useCallback(async (teamId: string, roster: RosterEntry[], staff: StaffEntry[], addedIds: string[] = []) => {
+    const updated = teams.map(tm => (tm.id !== teamId ? tm : withRoster(tm, roster, staff)));
+    await setTeamsBulk(updated);
+    if (rosterDraftRef.current?.teamId === teamId) rosterDraftRef.current = null;
+    await removeUnusedAdded(addedIds, roster);
+  }, [teams, setTeamsBulk, removeUnusedAdded]);
   const [showAddTeamModal, setShowAddTeamModal] = useState(false);
   const [newTeamName, setNewTeamName] = useState('');
   const [newTeamCoach, setNewTeamCoach] = useState('');
@@ -157,46 +211,31 @@ function PlayersTab({ tournament, tournamentPlayers, globalPlayers, addTournamen
     const nextIdx = teams.length + 1;
     const name = newTeamName.trim() || t('admin.tournamentDetail.playersTabInline.defaultTeamName', { idx: nextIdx });
     // 모달에서 입력한 멤버들을 선수로 등록하면서 팀에 추가
-    const memberIds: string[] = [];
-    const memberNames: string[] = [];
+    const roster: RosterEntry[] = [];
     for (const m of newTeamMembers) {
       const id = await addTournamentPlayer({ name: m.name, gender: m.gender || undefined });
-      if (id) {
-        memberIds.push(id);
-        memberNames.push(m.name);
-      }
+      if (id) roster.push({ playerId: id, name: m.name, gender: m.gender });
     }
+    const w = teamRosterWrite(roster, newTeamCoach.trim() ? [{ role: 'coach', name: newTeamCoach.trim() }] : []);
     const newTeam: Team = {
       id: `team_${Date.now()}`,
       name,
-      memberIds,
-      memberNames,
-      ...(newTeamCoach.trim() ? { coachName: newTeamCoach.trim() } : {}),
+      roster: w.roster,
+      staff: w.staff,
+      memberIds: w.memberIds,
+      memberNames: w.memberNames,
+      ...(w.coachName ? { coachName: w.coachName } : {}),
     };
     await setTeamsBulk([...teams, newTeam]);
     setShowAddTeamModal(false);
     window.scrollTo({ top: 0, behavior: 'smooth' });
-  }, [teams, newTeamName, newTeamMembers, addTournamentPlayer, setTeamsBulk]);
+  }, [teams, newTeamName, newTeamCoach, newTeamMembers, addTournamentPlayer, setTeamsBulk, t]);
 
   const handleDeleteTeam = useCallback(async (teamId: string) => {
     if (!await showConfirm({ message: t('admin.tournamentDetail.playersTabInline.deleteTeamConfirm'), destructive: true })) return;
     await setTeamsBulk(teams.filter(t => t.id !== teamId));
   }, [teams, setTeamsBulk]);
 
-
-  const handleRemoveMemberFromTeam = useCallback(async (memberId: string, teamId: string) => {
-    const updated = teams.map(t => {
-      if (t.id !== teamId) return t;
-      const idx = (t.memberIds || []).indexOf(memberId);
-      if (idx === -1) return t;
-      return {
-        ...t,
-        memberIds: (t.memberIds || []).filter((_, i) => i !== idx),
-        memberNames: (t.memberNames || []).filter((_, i) => i !== idx),
-      };
-    });
-    await setTeamsBulk(updated);
-  }, [teams, setTeamsBulk]);
 
   const toggleSeed = (playerId: string, name: string) => {
     const existing = seeds.findIndex(s => s.playerId === playerId);
@@ -445,15 +484,21 @@ function PlayersTab({ tournament, tournamentPlayers, globalPlayers, addTournamen
                 const isEditing = editingTeamId === team.id;
                 const globalMaxReserves = tournament.teamRules?.maxReserves;
                 const globalGenderRatio = tournament.teamRules?.genderRatio;
-                const memberCount = (team.memberIds || []).length;
+                const teamRoster = rosterOf(team, tournamentPlayers);
+                const memberCount = teamRoster.length;
+                const coachName = primaryCoachName(team);
                 return (
                   <div key={team.id} className="bg-gray-800 rounded-lg p-4 border border-gray-600">
                     <div className="flex items-center justify-between">
-                      <h3 className="text-lg font-bold text-cyan-400">{team.coachName ? t('admin.tournamentDetail.playersTabInline.teamHeaderWithCoach', { name: team.name, count: memberCount, coach: team.coachName }) : t('admin.tournamentDetail.playersTabInline.teamHeader', { name: team.name, count: memberCount })}</h3>
+                      <h3 className="text-lg font-bold text-cyan-400">{coachName ? t('admin.tournamentDetail.playersTabInline.teamHeaderWithCoach', { name: team.name, count: memberCount, coach: coachName }) : t('admin.tournamentDetail.playersTabInline.teamHeader', { name: team.name, count: memberCount })}</h3>
                       <div className="flex items-center gap-2">
                         <button
                           className="text-sm text-blue-400 hover:text-blue-300"
-                          onClick={() => isEditing ? setEditingTeamId(null) : startEditing(team.id)}
+                          onClick={async () => {
+                            // 저장하지 않은 명단 변경이 있으면 확인 (편집을 닫거나 다른 팀을 열 때)
+                            if (!await confirmLeaveEditing()) return;
+                            if (isEditing) setEditingTeamId(null); else startEditing(team.id);
+                          }}
                           aria-label={isEditing ? t('admin.tournamentDetail.playersTabInline.foldAriaLabel', { name: team.name }) : t('admin.tournamentDetail.playersTabInline.editAriaLabel', { name: team.name })}
                         >
                           {isEditing ? t('admin.tournamentDetail.playersTabInline.foldButton') : t('admin.tournamentDetail.playersTabInline.editButton')}
@@ -467,69 +512,42 @@ function PlayersTab({ tournament, tournamentPlayers, globalPlayers, addTournamen
                         </button>
                       </div>
                     </div>
-                    {/* 팀 멤버 목록 (항상 표시) */}
+                    {/* 팀 멤버 목록 (편집 중이 아닐 때): 성별·시각 등급·소속 */}
+                    {!isEditing && (
                     <ul className="mt-2 space-y-1">
-                      {(team.memberIds ?? []).map((memberId, i) => {
-                        const memberName = (team.memberNames ?? [])[i] ?? memberId;
-                        const player = tournamentPlayers.find(p => p.id === memberId);
-                        return (
-                          <li key={memberId} className="flex items-center justify-between bg-gray-700 rounded px-3 py-1.5">
-                            <span className="text-gray-200">
-                              {memberName}
-                              {player?.gender === 'male' && <span className="ml-1 text-xs text-blue-400">{t('common.gender.male')}</span>}
-                              {player?.gender === 'female' && <span className="ml-1 text-xs text-pink-400">{t('common.gender.female')}</span>}
-                            </span>
-                            {isEditing && (
-                            <button
-                              className="text-red-400 hover:text-red-300 font-bold text-sm"
-                              onClick={() => handleRemoveMemberFromTeam(memberId, team.id)}
-                              aria-label={t('admin.tournamentDetail.playersTabInline.removeMemberAriaLabel', { name: memberName })}
-                            >
-                              x
-                            </button>
-                            )}
-                          </li>
-                        );
-                      })}
+                      {teamRoster.map(m => (
+                        <li key={m.playerId} className="bg-gray-700 rounded px-3 py-1.5 text-gray-200">
+                          {m.name}
+                          {m.gender === 'male' && <span className="ml-1 text-xs text-blue-400">{t('common.gender.male')}</span>}
+                          {m.gender === 'female' && <span className="ml-1 text-xs text-pink-400">{t('common.gender.female')}</span>}
+                          {m.visualClass && m.visualClass !== 'unknown' && <span className="ml-1 text-xs text-gray-300">[{t(`common.teamComposition.visualClass.${m.visualClass}`)}]</span>}
+                          {m.affiliation && <span className="ml-1 text-xs text-gray-400">({m.affiliation})</span>}
+                        </li>
+                      ))}
                     </ul>
+                    )}
                     {memberCount === 0 && (
                       <p className="text-gray-400 text-sm mt-2">{t('admin.tournamentDetail.playersTabInline.addMemberPlaceholder')}</p>
                     )}
                     {/* 편집 모드에서만 추가/설정 표시 */}
                     {isEditing && <>
-                    {/* 팀 내 선수 추가 */}
-                    <div className="mt-3">
-                      <KoreanNameInput
-                        placeholder={t('admin.tournamentDetail.playersTabInline.playerNamePlaceholder')}
-                        ariaLabel={t('admin.tournamentDetail.playersTabInline.addMemberToTeamAriaLabel', { team: team.name })}
-                        onSubmit={async (name, gender) => {
-                          const id = await addTournamentPlayer({ name, gender: (gender as 'male' | 'female') || undefined });
-                          if (!id) return;
-                          const updated = teams.map(t => t.id !== team.id ? t : {
-                            ...t,
-                            memberIds: [...(t.memberIds || []), id],
-                            memberNames: [...(t.memberNames || []), name],
-                          });
-                          await setTeamsBulk(updated);
-                        }}
-                      />
-                    </div>
+                    {/* 팀 명단 편집: 선수·관계자 (M0h) */}
+                    <TeamRosterEditor
+                      team={team}
+                      players={tournamentPlayers}
+                      rules={teamRules}
+                      onAddPlayer={(name, gender) => addTournamentPlayer({ name, gender: gender || undefined })}
+                      onSave={(roster, staff, addedIds) => saveTeamRoster(team.id, roster, staff, addedIds)}
+                      onDraftChange={draft => {
+                        if (draft) rosterDraftRef.current = { teamId: team.id, draft };
+                        else if (rosterDraftRef.current?.teamId === team.id) rosterDraftRef.current = null;
+                      }}
+                    />
                     {/* Per-team settings editor (로컬 state로 편집, 저장 버튼으로 한번에 반영) */}
                       <div className="mt-3 pt-3 border-t border-gray-700 space-y-3">
                         <p className="text-xs text-gray-400">
                           {t('admin.tournamentDetail.playersTabInline.teamSettingsHint')}{globalMaxReserves != null || globalGenderRatio ? t('admin.tournamentDetail.playersTabInline.teamSettingsHintDefaults', { reserves: globalMaxReserves ?? '-', male: globalGenderRatio?.male ?? '-', female: globalGenderRatio?.female ?? '-' }) : ''})
                         </p>
-                        <div>
-                          <label className="block text-sm text-gray-300 mb-1">{t('admin.tournamentDetail.playersTabInline.coachLabel')}</label>
-                          <input
-                            type="text"
-                            className="input w-full"
-                            value={editCoachName}
-                            placeholder={t('admin.tournamentDetail.playersTabInline.coachPlaceholder')}
-                            onChange={e => setEditCoachName(e.target.value)}
-                            aria-label={t('admin.tournamentDetail.playersTabInline.coachAriaLabel', { team: team.name })}
-                          />
-                        </div>
                         <div>
                           <label className="block text-sm text-gray-300 mb-1">{t('admin.tournamentDetail.playersTabInline.reserveCountLabel')}</label>
                           <input

@@ -348,3 +348,41 @@ describe('time limit / golden goal / IBSA fields (M0f)', () => {
     expect(payload['rules/ibsaSanctioned']).toBe(true);
   });
 });
+
+describe('team composition rules in the editor (M0h)', () => {
+  const T = { type: 'team', stages: [{ id: 'q', type: 'qualifying' }] };
+  const S = TOURNAMENT_SCOPE;
+
+  it('validates roster range, roster vs players on court and the exact composition sum', () => {
+    let d = setFieldValue(emptyDraft(), S, 'teamComposition.rosterMin', 5);
+    d = setFieldValue(d, S, 'teamComposition.rosterMax', 4);
+    expect(validateDraft(T, d).map(i => i.code)).toContain('rosterRange');
+    d = setFieldValue(emptyDraft(), S, 'teamComposition.rosterMin', 2);
+    expect(validateDraft(T, d).map(i => i.code)).toContain('rosterBelowCourt');
+    d = setFieldValue(emptyDraft(), S, 'teamComposition.composition', { visuallyImpaired: 2, sighted: 2 });
+    expect(validateDraft(T, d).map(i => i.code)).toContain('compositionSum');
+    d = setFieldValue(emptyDraft(), S, 'teamComposition.composition', { visuallyImpaired: 2, sighted: 1 });
+    expect(validateDraft(T, d)).toEqual([]);
+    d = setFieldValue(emptyDraft(), S, 'teamComposition.substitutionsPerMatch', -1);
+    expect(validateDraft(T, d).map(i => i.code)).toContain('min');
+    // 개인전 대회에서는 단체전 항목을 검사하지 않는다
+    expect(validateDraft({ type: 'individual' }, setFieldValue(emptyDraft(), S, 'teamComposition.rosterMin', 2))).toEqual([]);
+  });
+
+  it('stores "no composition" as a 0/0 marker that clears the tournament value at a stage', () => {
+    let d = setFieldValue(emptyDraft(), S, 'teamComposition.composition', { visuallyImpaired: 2, sighted: 1 });
+    d = setFieldValue(d, 'q', 'teamComposition.composition', null);
+    expect(d.stages.q.teamComposition?.composition).toEqual({ visuallyImpaired: 0, sighted: 0 });
+    expect(displayValue(T, d, 'q', 'teamComposition.composition')).toBeNull();
+    expect(effectiveRules(T, d, 'q').teamComposition.composition).toBeNull();
+    expect(effectiveRules(T, d, S).teamComposition.composition).toEqual({ visuallyImpaired: 2, sighted: 1 });
+    expect(overriddenPaths(T, d, 'q')).toContain('teamComposition.composition');
+  });
+
+  it('writes teamComposition as its own rules section', () => {
+    const t = { ...T, id: 't', name: 'x', status: 'draft' };
+    const d = setFieldValue(emptyDraft(), S, 'teamComposition.substitutionsPerMatch', 2);
+    const payload = buildRulesWritePayload(t, d);
+    expect(payload['rules/teamComposition']).toEqual({ substitutionsPerMatch: 2 });
+  });
+});

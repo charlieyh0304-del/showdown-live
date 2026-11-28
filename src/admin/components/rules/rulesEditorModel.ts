@@ -82,6 +82,16 @@ export const RULE_FIELD_PATHS = [
   'qualification.wildcards',
   'qualification.avoidSameGroupFirstRound',
   'schedule.minRestMinutes',
+  'teamComposition.rosterMin',
+  'teamComposition.rosterMax',
+  'teamComposition.delegationMax',
+  'teamComposition.lineupMixedGender',
+  'teamComposition.composition',
+  'teamComposition.substitutionsPerMatch',
+  'teamComposition.substitutionReasons',
+  'teamComposition.substituteKeepsSlot',
+  'teamComposition.replacedMayReturn',
+  'teamComposition.noSubstituteInjury',
   'ibsaSanctioned',
 ] as const;
 
@@ -90,7 +100,7 @@ export type RuleFieldPath = (typeof RULE_FIELD_PATHS)[number];
 /** 대회 전체에서만 정하는 항목 (프리셋) */
 const LAYER_SECTIONS = [
   'presetId', 'scoring', 'roundScoring', 'standingsPoints', 'walkover', 'retirement',
-  'tiebreak', 'finalRanking', 'qualification', 'schedule', 'ibsaSanctioned',
+  'tiebreak', 'finalRanking', 'qualification', 'schedule', 'teamComposition', 'ibsaSanctioned',
 ] as const;
 
 /**
@@ -186,6 +196,8 @@ function isOffField(path: string): boolean {
 }
 
 export function toLayerValue(path: string, value: unknown): unknown {
+  // 코트 위 정확한 구성 없음 = 0/0 표식 (Firebase는 null을 저장하지 못한다)
+  if (path === 'teamComposition.composition' && value === null) return { visuallyImpaired: 0, sighted: 0 };
   if (path === 'walkover.setScore' && value === null) return 0;
   if (isOffField(path) && value === null) return 0;
   if (path === 'roundScoring' && value === null) return { fromRound: 0 };
@@ -269,6 +281,7 @@ export function displayValue(t: TournamentLike, draft: RulesDraft, scope: string
     if (isAutoField(path) && raw === 0) return null;
     if (isOffField(path) && raw === 0) return null;
     if (path.endsWith('.serveRotation') && raw === '') return null;
+    if (path === 'teamComposition.composition' && isObject(raw) && !raw.visuallyImpaired && !raw.sighted) return null;
     return raw;
   }
   return getPath(effectiveRules(t, draft, scope), path);
@@ -414,7 +427,10 @@ export type RuleIssueCode =
   | 'lotSeedMissing'
   | 'confirmRequired'
   | 'sideChangeRange'
-  | 'rotationInvalid';
+  | 'rotationInvalid'
+  | 'rosterRange'
+  | 'rosterBelowCourt'
+  | 'compositionSum';
 
 export interface RuleIssue {
   scope: string;
@@ -460,6 +476,13 @@ const NUMBER_CONSTRAINTS: Record<string, NumberConstraint> = {
   'scoring.team.timeLimitSeconds': { min: 0, max: MAX_TIME_LIMIT_SECONDS, integer: true },
   'roundScoring.individual.timeLimitSeconds': { min: 0, max: MAX_TIME_LIMIT_SECONDS, integer: true },
   'roundScoring.team.timeLimitSeconds': { min: 0, max: MAX_TIME_LIMIT_SECONDS, integer: true },
+  // 단체전 운영 (M0h)
+  'teamComposition.rosterMin': { min: 1, max: 30, integer: true },
+  'teamComposition.rosterMax': { min: 1, max: 30, integer: true },
+  'teamComposition.delegationMax': { min: 0, max: 60, integer: true },
+  'teamComposition.substitutionsPerMatch': { min: 0, max: 10, integer: true },
+  'teamComposition.composition.visuallyImpaired': { min: 0, max: 9, integer: true },
+  'teamComposition.composition.sighted': { min: 0, max: 9, integer: true },
 };
 
 function checkNumber(scope: string, path: string, raw: unknown, c: NumberConstraint, out: RuleIssue[]) {
@@ -515,6 +538,16 @@ function validateScope(t: TournamentLike, draft: RulesDraft, scope: string): Rul
       }
     }
     if (eff.tiebreak.criteria.length === 0) out.push({ scope, path: 'tiebreak.criteria', code: 'tiebreakEmpty' });
+    // 단체전 운영 (M0h): 단체전 대회에서만 검사한다
+    if (matchKindOf(t.type) === 'team') {
+      const tc = eff.teamComposition;
+      const court = playersOnCourtOf(eff.scoring.team);
+      if (tc.rosterMin > tc.rosterMax) out.push({ scope, path: 'teamComposition.rosterMax', code: 'rosterRange', params: { min: tc.rosterMin } });
+      else if (tc.rosterMin < court) out.push({ scope, path: 'teamComposition.rosterMin', code: 'rosterBelowCourt', params: { players: court } });
+      if (tc.composition && tc.composition.visuallyImpaired + tc.composition.sighted !== court) {
+        out.push({ scope, path: 'teamComposition.composition', code: 'compositionSum', params: { players: court } });
+      }
+    }
   }
   return out;
 }

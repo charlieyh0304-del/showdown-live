@@ -1,7 +1,9 @@
 import type { CompetitionRulesInput } from '../rules/competitionRules';
 import type { MatchClock } from '../rules/timeLimit';
+import type { RosterEntry, StaffEntry, TeamLineup } from '../rules/teamComposition';
 
 export type { CompetitionRulesInput } from '../rules/competitionRules';
+export type { RosterEntry, StaffEntry, StaffRole, TeamLineup, VisualClass } from '../rules/teamComposition';
 
 // ===== 대회 유형 =====
 export type TournamentType = 'individual' | 'team' | 'randomTeamLeague';
@@ -440,9 +442,19 @@ export interface Match {
   decidedBy?: 'time_limit' | 'golden_goal' | null;
   // 사이드체인지 타이머 동기화
   sideChangeStartTime?: number | null;    // 사이드체인지 시작 시각 (null = Firebase에서 삭제)
-  // 선수 교체 사용 여부
+  // 선수 교체 사용 여부 (레거시: 교체 기록이 없으면 true = 1회 사용)
   team1SubUsed?: boolean;
   team2SubUsed?: boolean;
+  /** 교체 기록 (M0h): 횟수 제한·빠진 선수 재투입 금지에 쓴다 */
+  team1Substitutions?: SubstitutionRecord[];
+  team2Substitutions?: SubstitutionRecord[];
+  /**
+   * 동전 던지기에서 공개한 출전 명단 사본 (M0h). 공개 전 명단은 비공개 경로 lineups/{tid}/{mid}에 있다
+   * (관리자·심판만 읽음, database.rules.json). 관중 화면은 lineupRevealedAt이 있을 때만 이 사본을 보여 준다.
+   */
+  team1Lineup?: TeamLineup | null;
+  team2Lineup?: TeamLineup | null;
+  lineupRevealedAt?: number | null;
   // 현재 출전 선수 (교체 반영)
   team1ActivePlayerIds?: string[];
   team1ActivePlayerNames?: string[];
@@ -531,6 +543,27 @@ export interface Team {
   coachId?: string;
   maxReserves?: number;
   genderRatio?: { male: number; female: number };
+  /**
+   * 선수 명단 (M0h): 성별·시각 등급·소속. 쓸 때는 memberIds/memberNames도 같이 맞춘다
+   * (shared/rules/teamComposition teamRosterWrite). 읽을 때는 rosterOf(team)로 새·옛 필드를 모두 읽는다.
+   */
+  roster?: RosterEntry[];
+  /** 관계자: 코치(여러 명), 가이드·보호자, 매니저. 첫 코치가 coachName으로도 저장된다. staffOf(team)로 읽는다. */
+  staff?: StaffEntry[];
+}
+
+/** 경기 중 선수 교체 기록 (M0h) */
+export interface SubstitutionRecord {
+  outId: string;
+  outName: string;
+  inId: string;
+  inName: string;
+  /** 서브 순서 자리 (0부터) */
+  slot: number;
+  /** technical | medical | tactical */
+  reason: string;
+  set: number;
+  time: number;
 }
 
 // ===== 팀전 내 개별 경기 (레거시 호환용) =====

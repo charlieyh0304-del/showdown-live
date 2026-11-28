@@ -1,7 +1,8 @@
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import type { Match, MatchStatus } from '@shared/types';
+import type { Match, MatchStatus, Player, Team, Tournament } from '@shared/types';
 import { useSlotLabel, type SlotLabel } from '@shared/hooks/useSlotLabel';
+import LineupSubmitDialog from './LineupSubmitDialog';
 
 /** 미정 슬롯은 흐린 기울임꼴 '미정' + 스크린리더용 출처 경기 설명 */
 function SlotName({ slot }: { slot: SlotLabel }) {
@@ -55,6 +56,8 @@ export interface MatchListSectionProps {
   setEditPlayer1: (v: string) => void;
   setEditPlayer2: (v: string) => void;
   handleEditMatch: () => Promise<void>;
+  /** 단체전 출전 명단 사전 제출 (M0h). 없으면 버튼을 숨긴다. */
+  lineupContext?: { tournament: Tournament; teams: Team[]; players: Player[] };
 }
 
 export default function MatchListSection({
@@ -76,8 +79,11 @@ export default function MatchListSection({
   setEditPlayer1,
   setEditPlayer2,
   handleEditMatch,
+  lineupContext,
 }: MatchListSectionProps) {
   const { t } = useTranslation();
+  const [lineupMatchId, setLineupMatchId] = useState<string | null>(null);
+  const lineupMatch = lineupMatchId ? matches.find(m => m.id === lineupMatchId) ?? null : null;
   const slotLabel = useSlotLabel(matches);
   const [visibleCount, setVisibleCount] = useState(MATCHES_PER_PAGE);
 
@@ -99,7 +105,7 @@ export default function MatchListSection({
             if (aIsQual !== bIsQual) return aIsQual - bIsQual;
             return (a.createdAt ?? 0) - (b.createdAt ?? 0);
           }).slice(0, visibleCount).map((match, matchIdx) => (
-            <div key={match.id} className="card space-y-3" role="listitem" aria-setsize={matches.length} aria-posinset={matchIdx + 1}>
+            <div key={match.id} data-match-card={match.id} tabIndex={-1} className="card space-y-3" role="listitem" aria-setsize={matches.length} aria-posinset={matchIdx + 1}>
               <div className="flex items-center justify-between flex-wrap gap-2">
                 <div className="flex items-center gap-3">
                   {/* Reorder buttons */}
@@ -138,6 +144,17 @@ export default function MatchListSection({
                   </span>
                 </div>
                 <div className="flex items-center gap-2">
+                  {lineupContext && match.type === 'team' && match.status === 'pending' && !isCompleted && (
+                    <button
+                      type="button"
+                      className="text-xs text-cyan-300 hover:text-cyan-200 border border-cyan-600 rounded px-2 py-1"
+                      style={{ minHeight: '44px' }}
+                      onClick={() => setLineupMatchId(match.id)}
+                      aria-label={t('admin.lineupSubmit.openAria', { team1: match.team1Name ?? '?', team2: match.team2Name ?? '?' })}
+                    >
+                      {match.lineupRevealedAt ? t('admin.lineupSubmit.openRevealed') : t('admin.lineupSubmit.open')}
+                    </button>
+                  )}
                   {match.status === 'pending' && !isCompleted && (
                     <button
                       className="text-xs text-blue-400 hover:text-blue-300 border border-blue-600 rounded px-2 py-1"
@@ -257,6 +274,20 @@ export default function MatchListSection({
             </div>
           </div>
         </div>
+      )}
+      {lineupContext && lineupMatch && (
+        <LineupSubmitDialog
+          tournament={lineupContext.tournament}
+          match={lineupMatch}
+          teams={lineupContext.teams}
+          players={lineupContext.players}
+          onClose={() => {
+            const id = lineupMatchId;
+            setLineupMatchId(null);
+            // 초점을 연 버튼 근처(경기 카드)로 돌려준다
+            requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-match-card="${id}"]`)?.focus());
+          }}
+        />
       )}
       {matches.length > visibleCount && (
         <button

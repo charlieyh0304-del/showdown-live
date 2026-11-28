@@ -647,6 +647,7 @@ export default function BracketTab({ tournament, matches, tournamentPlayers, tea
         setEditPlayer1={setEditPlayer1}
         setEditPlayer2={setEditPlayer2}
         handleEditMatch={handleEditMatch}
+        lineupContext={isTeamType ? { tournament, teams, players: tournamentPlayers } : undefined}
       />
     </div>
   );

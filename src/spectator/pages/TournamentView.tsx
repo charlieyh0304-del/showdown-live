@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, useCallback } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { useFavorites, useReferees, useTournamentReferees, useTournamentLocalPlayers } from '@shared/hooks/useFirebase';
+import { useFavorites, useReferees, useTeams, useTournamentReferees, useTournamentLocalPlayers } from '@shared/hooks/useFirebase';
 import { useSlotLabel } from '@shared/hooks/useSlotLabel';
 import { useNotificationSettings } from '@shared/hooks/useNotificationSettings';
 import { useAudioFeedback } from '@shared/hooks/useAudioFeedback';
@@ -40,6 +40,8 @@ export default function TournamentView() {
   const navigate = useNavigate();
   const { t } = useTranslation();
   const data = useSpectatorData(id);
+  // 팀 상세의 등록 선수·관계자 (M0h). 팀 노드는 공개 읽기다.
+  const { teams } = useTeams(id);
   const { tournament, matches: allMatches, schedule, loading } = data;
   const { favoriteIds, isFavorite, toggleFavorite } = useFavorites();
   const { referees } = useReferees();
@@ -128,7 +130,8 @@ export default function TournamentView() {
   let content: React.ReactNode;
   if (route.kind === 'player') {
     const person = people.find(p => p.kind !== 'referee' && (p.id === route.key || p.name === route.key)) ?? null;
-    content = <PlayerDetail person={person} playerKey={route.key} tournament={tournament} tournamentId={id} matches={allMatches} schedule={schedule} slotLabel={slotLabel} now={now} isFavorite={isFavorite} toggleFavorite={toggleFavorite} nameOf={nameOf} divisions={divisions} />;
+    const team = person?.kind === 'team' ? teams.find(tm => tm.id === person.id) ?? null : null;
+    content = <PlayerDetail team={team} person={person} playerKey={route.key} tournament={tournament} tournamentId={id} matches={allMatches} schedule={schedule} slotLabel={slotLabel} now={now} isFavorite={isFavorite} toggleFavorite={toggleFavorite} nameOf={nameOf} divisions={divisions} />;
   } else if (route.kind === 'referee') {
     const person = people.find(p => p.kind === 'referee' && p.id === route.key) ?? null;
     content = <RefereeDetail person={person} refereeId={route.key} assignedIds={assignments[route.key]?.assignedMatchIds || []} tournament={tournament} tournamentId={id} matches={allMatches} schedule={schedule} slotLabel={slotLabel} now={now} />;

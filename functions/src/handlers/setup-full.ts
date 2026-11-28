@@ -3,13 +3,16 @@
  */
 import { db, asString, asNumber, asBoolean } from "../db-helpers";
 import { buildSetupRules } from "../lib/setup-rules";
+import { planStaff, teamMemberInputs, type RosterPlayerInput, type StaffInput } from "../lib/team-ops";
+import { teamRosterWrite } from "../shared/rules/teamComposition";
 
 export async function setupFullTournament(input: Record<string, unknown>): Promise<string> {
   const now = Date.now();
   const tourType = asString(input.type, "individual");
   const isTeamTour = tourType === "team" || tourType === "randomTeamLeague";
   const players = (input.players as Array<{ name: string; club?: string; class?: string; gender?: string }>) || [];
-  const inputTeams = (input.teams as Array<{ name: string; memberNames?: string[]; coachName?: string }>) || [];
+  // 팀: memberNames(이름만) 또는 players(이름·성별·시각 등급·소속), staff(코치·가이드·매니저) (M0h)
+  const inputTeams = (input.teams as Array<{ name: string; memberNames?: string[]; coachName?: string; players?: RosterPlayerInput[]; staff?: StaffInput[] }>) || [];
 
   // 코드 가드: type=team인데 teams가 비어있으면 에러
   if (isTeamTour && inputTeams.length === 0) {
@@ -179,15 +182,15 @@ export async function setupFullTournament(input: Record<string, unknown>): Promi
     // 팀전: 팀 등록 + 팀원을 선수로도 등록
     for (const team of inputTeams) {
       const teamId = db.ref(`teams/${tid}`).push().key!;
-      const memberIds: string[] = [];
-      for (const mName of (team.memberNames || [])) {
-        const pKey = db.ref(`tournamentPlayers/${tid}`).push().key!;
-        bulkUpdate[`tournamentPlayers/${tid}/${pKey}`] = { name: mName, club: "", class: "", gender: "", createdAt: now };
-        memberIds.push(pKey);
+      const members = teamMemberInputs(team, () => db.ref(`tournamentPlayers/${tid}`).push().key!);
+      for (const m of members) {
+        bulkUpdate[`tournamentPlayers/${tid}/${m.playerId}`] = { name: m.name, club: m.affiliation || "", class: m.visualClass && m.visualClass !== "unknown" ? m.visualClass : "", gender: m.gender || "", createdAt: now };
       }
+      const staff = planStaff(Array.isArray(team.staff) ? team.staff : team.coachName ? [{ role: "coach", name: team.coachName }] : []);
+      const w = teamRosterWrite(members, staff);
       bulkUpdate[`teams/${tid}/${teamId}`] = {
-        name: team.name, memberIds, memberNames: team.memberNames || [], createdAt: now,
-        ...(team.coachName ? { coachName: team.coachName } : {}),
+        name: team.name, roster: w.roster, staff: w.staff, memberIds: w.memberIds, memberNames: w.memberNames, createdAt: now,
+        ...(w.coachName ? { coachName: w.coachName } : {}),
       };
       idMap.set(team.name, teamId);
       nameMap.set(teamId, team.name);

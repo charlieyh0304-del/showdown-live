@@ -1,7 +1,8 @@
 import { useMemo } from 'react';
 import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import type { Match, ScheduleSlot, Tournament } from '@shared/types';
+import type { Match, ScheduleSlot, Team, Tournament } from '@shared/types';
+import { TeamRosterPanel } from './TeamLineups';
 import { calculateGroupRanking, finalRankingRows, participantStats } from '@shared/utils/ranking';
 import MatchListItem, { type SlotLabelFn } from './MatchListItem';
 import { buildScheduleRows, groupProgress, matchesOfPlayer, matchesOfReferee, nextMatchRows } from '../../utils/spectatorData';
@@ -28,10 +29,12 @@ export interface PlayerDetailProps extends CommonProps {
   nameOf?: (name: string) => string;
   /** 대회의 부 목록: 둘 이상이면 이 선수가 나간 모든 부를 보여 준다 (matches는 부로 거르지 않은 전체 경기) */
   divisions?: ReadonlyArray<Division>;
+  /** 팀 상세일 때 그 팀 (등록 선수·관계자 표시, M0h) */
+  team?: Team | null;
 }
 
 /** 선수(팀) 상세: 지금 경기·다음 경기, 현재 순위(조 경기 중이면 잠정), 전적, 일정과 결과 */
-export function PlayerDetail({ person, playerKey, tournament, tournamentId, matches, schedule, slotLabel, now, isFavorite, toggleFavorite, nameOf = n => n, divisions = [] }: PlayerDetailProps) {
+export function PlayerDetail({ person, playerKey, tournament, tournamentId, matches, schedule, slotLabel, now, isFavorite, toggleFavorite, nameOf = n => n, divisions = [], team = null }: PlayerDetailProps) {
   const { t } = useTranslation();
   const id = person?.id || playerKey;
   const name = person?.name || playerKey;
@@ -103,6 +106,8 @@ export function PlayerDetail({ person, playerKey, tournament, tournamentId, matc
         <dt style={{ color: '#9ca3af' }}>{t('spectator.tournament.playerRecord.record')}</dt>
         <dd>{t('spectator.players.record', { w: stats?.wins ?? 0, l: stats?.losses ?? 0 })}{pct !== null && ` (${t('spectator.person.winRate', { pct })})`}</dd>
       </dl>
+
+      {team && <TeamRosterPanel team={team} />}
 
       <h3 style={h3Style}>{t('spectator.person.matches', { count: rows.length })}</h3>
       <ul style={{ listStyle: 'none', display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>

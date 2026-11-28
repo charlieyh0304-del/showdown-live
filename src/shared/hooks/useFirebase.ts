@@ -16,6 +16,7 @@ import {
   type MatchesBulkOptions,
   type WriteResult,
 } from '../utils/dataWrites';
+import { lineupFrom, lineupPath, type LineupSide, type TeamLineup } from '../rules/teamComposition';
 
 /** matches/{tid} 아래에 쓸 새 경기 키 (쓰기 없음, 오프라인에서도 동작) */
 export function newMatchKey(tournamentId: string): string {
@@ -173,6 +174,9 @@ function normalizeMatchArrays(m: Record<string, unknown>): void {
   if (m.team1ActivePlayerNames && !Array.isArray(m.team1ActivePlayerNames)) m.team1ActivePlayerNames = Object.values(m.team1ActivePlayerNames as object);
   if (m.team2ActivePlayerIds && !Array.isArray(m.team2ActivePlayerIds)) m.team2ActivePlayerIds = Object.values(m.team2ActivePlayerIds as object);
   if (m.team2ActivePlayerNames && !Array.isArray(m.team2ActivePlayerNames)) m.team2ActivePlayerNames = Object.values(m.team2ActivePlayerNames as object);
+  for (const k of ['team1PlayerOrder', 'team2PlayerOrder', 'team1Substitutions', 'team2Substitutions'] as const) {
+    if (m[k] && !Array.isArray(m[k])) m[k] = Object.values(m[k] as object);
+  }
   // Cap scoreHistory after normalization
   capScoreHistory(m);
 }
@@ -203,6 +207,8 @@ function normalizeTournamentArrays(t: Record<string, unknown>): void {
 function normalizeTeamArrays(t: Record<string, unknown>): void {
   if (t.memberIds && !Array.isArray(t.memberIds)) t.memberIds = Object.values(t.memberIds as object);
   if (t.memberNames && !Array.isArray(t.memberNames)) t.memberNames = Object.values(t.memberNames as object);
+  if (t.roster && !Array.isArray(t.roster)) t.roster = Object.values(t.roster as object);
+  if (t.staff && !Array.isArray(t.staff)) t.staff = Object.values(t.staff as object);
 }
 
 // Normalize Court array fields from Firebase
@@ -663,6 +669,44 @@ export function useTeams(tournamentId: string | null) {
   }, [tournamentId]);
 
   return { teams, loading, setTeamsBulk };
+}
+
+// ===== 경기 출전 명단 (비공개, M0h) =====
+/**
+ * 동전 던지기 전 비공개 라인업 (lineups/{tid}/{mid}/{team1|team2}). 관리자·심판만 읽을 수 있다(database.rules.json).
+ * 관중 화면은 이 훅을 쓰지 않는다(공개된 사본 match.team1Lineup/team2Lineup을 읽는다).
+ */
+export function useMatchLineups(tournamentId: string | null, matchId: string | null) {
+  const [lineups, setLineups] = useState<{ team1: TeamLineup | null; team2: TeamLineup | null }>({ team1: null, team2: null });
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    if (!tournamentId || !matchId) { setLineups({ team1: null, team2: null }); setLoading(false); return; }
+    let isMounted = true;
+    const unsub = subscribeToPath(lineupPath(tournamentId, matchId), (snap) => {
+      if (!isMounted) return;
+      const data = (snap.val() ?? {}) as Record<string, unknown>;
+      setLineups({ team1: lineupFrom(data.team1), team2: lineupFrom(data.team2) });
+      setLoading(false);
+    });
+    // 권한이 없거나 연결이 늦으면 값 콜백이 오지 않는다: 기다리지 않고 '낸 라인업 없음'으로 진행한다(심판이 직접 입력)
+    const timer = setTimeout(() => { if (isMounted) setLoading(false); }, 4000);
+    return () => { isMounted = false; clearTimeout(timer); unsub(); };
+  }, [tournamentId, matchId]);
+
+  /** 한 팀 라인업 저장 (null = 삭제). 성공하면 true. */
+  const saveLineup = useCallback(async (side: LineupSide, lineup: TeamLineup | null): Promise<boolean> => {
+    if (!tournamentId || !matchId) return false;
+    try {
+      await set(ref(database, lineupPath(tournamentId, matchId, side)), lineup ? toFirebaseValue(lineup) : null);
+      return true;
+    } catch (err) {
+      console.error('[useMatchLineups] save failed:', err);
+      return false;
+    }
+  }, [tournamentId, matchId]);
+
+  return { lineups, loading, saveLineup };
 }
 
 // ===== 대회별 참가 선수 (로컬 Player 객체 저장) =====

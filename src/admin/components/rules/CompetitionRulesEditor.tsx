@@ -139,6 +139,11 @@ export default function CompetitionRulesEditor({
     if (path.endsWith('.minLead')) return (v as number) >= 2 ? t('admin.rulesEditor.valueOn') : t('admin.rulesEditor.valueOff');
     if (path.endsWith('.timeLimitSeconds')) return typeof v === 'number' && v > 0 ? t('admin.rulesEditor.timeLimit.minutesValue', { min: Math.round(v / 60) }) : t('admin.rulesEditor.valueNone');
     if (path === 'tiebreak.criteria') return toList<string>(v).map(criterionName).join(t('admin.rulesEditor.tiebreak.joiner'));
+    if (path === 'teamComposition.composition') {
+      const c = v as { visuallyImpaired: number; sighted: number };
+      return t('admin.rulesEditor.team.compositionValue', { vi: c.visuallyImpaired, sighted: c.sighted });
+    }
+    if (path === 'teamComposition.delegationMax' && v === 0) return t('admin.rulesEditor.team.noLimit');
     if (path === 'roundScoring') {
       const r = v as { fromRound: number; individual?: { setsToWin?: number }; team?: { setsToWin?: number } };
       const win = r[kind]?.setsToWin;
@@ -151,6 +156,8 @@ export default function CompetitionRulesEditor({
       'finalRanking.fifthToEighth': { joint: 'finalRanking.joint', qualifying_record: 'finalRanking.qualifyingRecord' },
       'finalRanking.lowerPlaces': { joint: 'finalRanking.joint', qualifying_record: 'finalRanking.qualifyingRecord' },
       'retirement.mode': { keep_played: 'walkover.retirementKeep', as_walkover: 'walkover.retirementVoid', as_recorded: 'walkover.retirementRecorded' },
+      'teamComposition.substitutionReasons': { technical_medical: 'team.reasonsTechMedical', any: 'team.reasonsAny' },
+      'teamComposition.noSubstituteInjury': { retirement: 'team.injuryRetirement', manual: 'team.injuryManual' },
       [`${sp}.timeLimitUnit`]: { per_set: 'timeLimit.perSet', per_match: 'timeLimit.perMatch' },
       [`${sp}.goldenGoalMode`]: { next_point: 'timeLimit.nextPoint', goal_only: 'timeLimit.goalOnly' },
     };
@@ -823,6 +830,100 @@ export default function CompetitionRulesEditor({
         {renderCheck({ path: "qualification.avoidSameGroupFirstRound", label: t('admin.rulesEditor.qualification.avoidSameGroup') })}
       </fieldset>
       )}
+
+      {/* 단체전 운영: 명단·혼성·구성·교체 (M0h) */}
+      {kind === 'team' && (() => {
+        const tc = eff.teamComposition;
+        const compPath = 'teamComposition.composition';
+        const compRaw = value(compPath) as { visuallyImpaired?: number; sighted?: number } | null | undefined;
+        const compOn = !!compRaw && typeof compRaw === 'object';
+        const court = scoring.playersOnCourt ?? DEFAULT_PLAYERS_ON_COURT;
+        const compIssue = issueFor(compPath, `${compPath}.visuallyImpaired`, `${compPath}.sighted`);
+        const setComp = (k: 'visuallyImpaired' | 'sighted', raw: string) => {
+          const cur = { visuallyImpaired: compRaw?.visuallyImpaired ?? 0, sighted: compRaw?.sighted ?? 0 };
+          set(compPath, { ...cur, [k]: raw === '' ? Number.NaN : Number(raw) });
+        };
+        return (
+          <fieldset className="card space-y-4" aria-describedby={`${idPrefix}-team-help`}>
+            <legend className="text-xl font-bold">{t('admin.rulesEditor.team.legend')}</legend>
+            <p id={`${idPrefix}-team-help`} className="text-gray-400 text-sm">{t('admin.rulesEditor.team.help')}</p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              {renderNumber({ path: 'teamComposition.rosterMin', label: t('admin.rulesEditor.team.rosterMin'), help: t('admin.rulesEditor.team.rosterMinHelp'), min: 1, max: 30 })}
+              {renderNumber({ path: 'teamComposition.rosterMax', label: t('admin.rulesEditor.team.rosterMax'), help: t('admin.rulesEditor.team.rosterMaxHelp'), min: 1, max: 30 })}
+            </div>
+            {renderNumber({ path: 'teamComposition.delegationMax', label: t('admin.rulesEditor.team.delegationMax'), help: t('admin.rulesEditor.team.delegationMaxHelp'), min: 0, max: 60 })}
+            {renderCheck({ path: 'teamComposition.lineupMixedGender', label: t('admin.rulesEditor.team.mixedGender'), help: t('admin.rulesEditor.team.mixedGenderHelp') })}
+            {shown(compPath) && (
+              <div>
+                <label className="flex items-start gap-3 cursor-pointer">
+                  <input
+                    id={id(compPath)}
+                    type="checkbox"
+                    className="mt-1 w-5 h-5"
+                    checked={compOn}
+                    onChange={e => set(compPath, e.target.checked ? { visuallyImpaired: Math.max(0, court - 1), sighted: Math.min(1, court) } : null)}
+                    aria-describedby={describedBy(`${id(compPath)}-help`, compIssue && `${id(compPath)}-error`)}
+                  />
+                  <span className="font-semibold">{t('admin.rulesEditor.team.composition')}</span>
+                </label>
+                <p id={`${id(compPath)}-help`} className="text-gray-400 text-sm mt-1 ml-8">{t('admin.rulesEditor.team.compositionHelp', { players: court })}</p>
+                {compOn && (
+                  <div className="ml-8 mt-2 flex flex-wrap gap-4">
+                    {(['visuallyImpaired', 'sighted'] as const).map(k => {
+                      const fid = id(`${compPath}.${k}`);
+                      const v = compRaw?.[k];
+                      return (
+                        <div key={k}>
+                          <label htmlFor={fid} className="block font-semibold mb-1">{t(`admin.rulesEditor.team.${k}`)}</label>
+                          <input
+                            id={fid}
+                            type="number"
+                            inputMode="numeric"
+                            className={`input w-24 ${compIssue ? 'border-red-500 border-2' : ''}`}
+                            min={0}
+                            max={9}
+                            value={typeof v === 'number' && Number.isFinite(v) ? String(v) : ''}
+                            onChange={e => setComp(k, e.target.value)}
+                            aria-invalid={compIssue ? true : undefined}
+                            aria-describedby={compIssue ? `${id(compPath)}-error` : undefined}
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+                {renderError({ issue: compIssue, forId: id(compPath) })}
+                {renderOverride({ paths: [compPath], focusId: id(compPath) })}
+              </div>
+            )}
+            {renderNumber({ path: 'teamComposition.substitutionsPerMatch', label: t('admin.rulesEditor.team.substitutions'), help: t('admin.rulesEditor.team.substitutionsHelp'), min: 0, max: 10 })}
+            {renderRadios({
+              path: 'teamComposition.substitutionReasons',
+              legend: t('admin.rulesEditor.team.reasonsLegend'),
+              help: t('admin.rulesEditor.team.reasonsHelp'),
+              current: tc.substitutionReasons,
+              options: [
+                { value: 'technical_medical', label: t('admin.rulesEditor.team.reasonsTechMedical') },
+                { value: 'any', label: t('admin.rulesEditor.team.reasonsAny') },
+              ],
+              onSelect: v => set('teamComposition.substitutionReasons', v),
+            })}
+            {renderCheck({ path: 'teamComposition.substituteKeepsSlot', label: t('admin.rulesEditor.team.keepsSlot'), help: t('admin.rulesEditor.team.keepsSlotHelp') })}
+            {renderCheck({ path: 'teamComposition.replacedMayReturn', label: t('admin.rulesEditor.team.mayReturn'), help: t('admin.rulesEditor.team.mayReturnHelp') })}
+            {renderRadios({
+              path: 'teamComposition.noSubstituteInjury',
+              legend: t('admin.rulesEditor.team.injuryLegend'),
+              help: t('admin.rulesEditor.team.injuryHelp'),
+              current: tc.noSubstituteInjury,
+              options: [
+                { value: 'retirement', label: t('admin.rulesEditor.team.injuryRetirement') },
+                { value: 'manual', label: t('admin.rulesEditor.team.injuryManual') },
+              ],
+              onSelect: v => set('teamComposition.noSubstituteInjury', v),
+            })}
+          </fieldset>
+        );
+      })()}
 
       {/* 휴식 */}
       <fieldset className="card space-y-4">

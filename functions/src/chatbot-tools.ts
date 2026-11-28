@@ -20,6 +20,7 @@ import { generateFinals } from "./handlers/generate-finals";
 import { createTeamLeague } from "./handlers/create-team-league";
 import { createIndividualTournament } from "./handlers/create-individual-tournament";
 import { runFullSimulation } from "./handlers/run-full-simulation";
+import { setTeamRoster, submitLineup } from "./handlers/team-roster";
 
 // ===== Tool Definitions for Claude =====
 
@@ -157,7 +158,22 @@ export const TOOL_DEFINITIONS: Tool[] = [
         timeLimitUnit: { type: "string", enum: ["per_set", "per_match"], description: "시간 제한 단위: per_set(세트마다) / per_match(경기 전체)" },
         goldenGoalMode: { type: "string", enum: ["next_point", "goal_only"], description: "시간 만료 시 동점이면 골든골: next_point(다음 1점, 반칙 포함, IBSA) / goal_only(다음 골만)" },
         ibsaSanctioned: { type: "boolean", description: "IBSA 승인 대회 여부 (승인 대회는 시간 제한 금지 — 관리자 화면 경고)" },
-        stageId: { type: "string", description: "시간 제한 설정을 적용할 스테이지 ID (없으면 대회 전체)" },
+        stageId: { type: "string", description: "시간 제한·단체전 규칙을 적용할 스테이지 ID (없으면 대회 전체)" },
+        teamComposition: {
+          type: "object",
+          description: "단체전 명단·교체 규칙 (바꿀 항목만). 기본 IBSA: 등록 3~6명, 코트 위 혼성, 경기당 교체 1회(기술·의료 사유), 교체 선수가 서브 자리 승계, 빠진 선수 재투입 금지, 교체 선수 없이 부상이면 경기 포기",
+          properties: {
+            rosterMin: { type: "number" }, rosterMax: { type: "number" },
+            delegationMax: { type: "number", description: "선수+관계자 최대 인원 (0 = 제한 없음)" },
+            lineupMixedGender: { type: "boolean", description: "코트 위 혼성 의무" },
+            composition: { type: "object", properties: { visuallyImpaired: { type: "number" }, sighted: { type: "number" } }, description: "코트 위 정확한 구성 (예: 어울림 {visuallyImpaired:2, sighted:1}). 둘 다 0 = 없음" },
+            substitutionsPerMatch: { type: "number" },
+            substitutionReasons: { type: "string", enum: ["technical_medical", "any"] },
+            substituteKeepsSlot: { type: "boolean" },
+            replacedMayReturn: { type: "boolean" },
+            noSubstituteInjury: { type: "string", enum: ["retirement", "manual"] },
+          },
+        },
       },
       required: ["tournamentId"],
     },
@@ -515,6 +531,55 @@ export const TOOL_DEFINITIONS: Tool[] = [
     },
   },
   {
+    name: "set_team_roster",
+    description: "팀 명단과 관계자를 한 번에 정한다 (단체전). players: 선수 목록(이름, 성별 male/female, 시각 등급 B1/B2/B3/sighted, 소속 시도). 목록에 없는 선수는 명단에서 빠진다. 이미 대회에 있는 선수(다른 팀·개인 등록)는 playerId 또는 같은 이름으로 찾아 그대로 쓰고, 대회에 없는 이름만 새로 등록한다. 같은 이름의 대회 선수가 여럿이면 저장하지 않고 ambiguous로 후보 ID를 돌려주니 playerId로 다시 요청한다. staff: 관계자(role: coach 코치(여러 명 가능) / guide 가이드·보호자 / manager 매니저). 대회 규칙(등록 인원 3~6명 등)과 다르면 저장한 뒤 ruleIssues로 알려 준다.",
+    input_schema: {
+      type: "object" as const,
+      properties: {
+        tournamentId: { type: "string" },
+        teamId: { type: "string" },
+        players: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              name: { type: "string" },
+              playerId: { type: "string", description: "이미 있는 선수 ID (선택)" },
+              gender: { type: "string", enum: ["male", "female"] },
+              visualClass: { type: "string", enum: ["B1", "B2", "B3", "sighted"], description: "시각 등급. sighted = 비장애(어울림)" },
+              affiliation: { type: "string", description: "소속 (시도·학교·클럽)" },
+            },
+            required: ["name"],
+          },
+          description: "등록 선수 전체 목록 (순서 유지)",
+        },
+        staff: {
+          type: "array",
+          items: { type: "object", properties: { role: { type: "string", enum: ["coach", "guide", "manager"] }, name: { type: "string" } }, required: ["role", "name"] },
+          description: "관계자 전체 목록",
+        },
+      },
+      required: ["tournamentId", "teamId"],
+    },
+  },
+  {
+    name: "submit_lineup",
+    description: "단체전 경기 전 출전 명단(라인업)을 낸다. order = 코트에 설 선수(서브 순서, 1번 = 첫 서버), substitutes = 교체 선수, captain = 주장 (이름 또는 선수 ID). 대회 규칙(코트 위 인원, 혼성 출전, 시각장애/비장애 구성)에 맞지 않으면 저장하지 않고 issues로 알려 준다. 명단은 동전 던지기 전까지 비공개(관리자·심판만)이며 공개 뒤에는 바꿀 수 없다. 상대 팀 명단은 알려 주지 않는다.",
+    input_schema: {
+      type: "object" as const,
+      properties: {
+        tournamentId: { type: "string" },
+        matchId: { type: "string" },
+        side: { type: "string", enum: ["team1", "team2"], description: "경기의 팀1/팀2. teamId로 대신할 수 있다" },
+        teamId: { type: "string" },
+        order: { type: "array", items: { type: "string" }, description: "코트 위 선수 (서브 순서)" },
+        substitutes: { type: "array", items: { type: "string" } },
+        captain: { type: "string" },
+      },
+      required: ["tournamentId", "matchId", "order"],
+    },
+  },
+  {
     name: "list_teams",
     description: "팀 목록 조회.",
     input_schema: {
@@ -536,7 +601,7 @@ export const TOOL_DEFINITIONS: Tool[] = [
         groupId: { type: "string", description: "대회 그룹 ID. 같은 대회 안에서 남자부/여자부 등 카테고리를 묶을 때 사용. 같은 groupId를 가진 대회끼리 그룹으로 표시됨." },
         groupName: { type: "string", description: "대회 그룹 이름 (예: '2026 전국체전'). groupId 사용 시 필수." },
         scheduleDates: { type: "array", items: { type: "string" }, description: "경기 진행 날짜 목록 (여러 주에 걸쳐 진행 시). 예: ['2026-04-05','2026-04-12','2026-04-19']" },
-        teams: { type: "array", items: { type: "object", properties: { name: { type: "string" }, memberNames: { type: "array", items: { type: "string" } }, coachName: { type: "string" } }, required: ["name", "memberNames"] }, description: "팀 목록. 사용자가 지정한 대로 전달. 예: [{name:'전남', memberNames:['안윤환','이종경'], coachName:'고성순'}]" },
+        teams: { type: "array", items: { type: "object", properties: { name: { type: "string" }, memberNames: { type: "array", items: { type: "string" } }, coachName: { type: "string" }, players: { type: "array", items: { type: "object", properties: { name: { type: "string" }, gender: { type: "string", enum: ["male", "female"] }, visualClass: { type: "string", enum: ["B1", "B2", "B3", "sighted"] }, affiliation: { type: "string" } }, required: ["name"] }, description: "선수 정보(성별·시각 등급·소속)가 있으면 memberNames 대신 사용" }, staff: { type: "array", items: { type: "object", properties: { role: { type: "string", enum: ["coach", "guide", "manager"] }, name: { type: "string" } }, required: ["role", "name"] }, description: "관계자 (코치 여러 명, 가이드·보호자, 매니저)" } }, required: ["name"] }, description: "팀 목록. 사용자가 지정한 대로 전달. 예: [{name:'전남', memberNames:['안윤환','이종경'], coachName:'고성순'}] 또는 선수 정보가 있으면 [{name:'전남', players:[{name:'안윤환', gender:'male', visualClass:'B1', affiliation:'전남'}], staff:[{role:'coach', name:'고성순'}]}]" },
         randomTeam: { type: "boolean", description: "랜덤 팀 구성 (true면 randomTeamLeague 타입으로 생성)" },
         groupCount: { type: "number", description: "조 수 (기본 2)" },
         advancePerGroup: { type: "number", description: "조당 본선 진출 수 (기본 2)" },
@@ -819,6 +884,12 @@ export async function executeTool(
 
       case "list_teams":
         return await listTeams(input.tournamentId as string);
+
+      case "set_team_roster":
+        return await setTeamRoster(input);
+
+      case "submit_lineup":
+        return await submitLineup(input);
 
       // ===== 워크플로우 핸들러 =====
 

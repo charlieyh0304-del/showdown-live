@@ -54,6 +54,17 @@
       ".read": true,
       "$tournamentId": { ".write": "auth.token.role === 'admin'" }
     },
+    "lineups": {
+      "$tournamentId": {
+        "$matchId": {
+          ".read": "auth.token.role === 'admin' || auth.token.role === 'referee'",
+          ".write": "(auth.token.role === 'admin' || auth.token.role === 'referee') && !root.child('matches').child($tournamentId).child($matchId).child('lineupRevealedAt').exists()",
+          "$side": {
+            ".validate": "($side === 'team1' || $side === 'team2') && newData.hasChildren(['order', 'submittedAt'])"
+          }
+        }
+      }
+    },
     "schedule": {
       ".read": true,
       "$tournamentId": { ".write": "auth.token.role === 'admin'" }
