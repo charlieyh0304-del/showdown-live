@@ -466,7 +466,7 @@ describe('flow templates + final ranking of every participant', () => {
     const places = flowPlacements(ms, tour);
     expect(places).toHaveLength(12);
     expect(new Set(places.map(p => p.id)).size).toBe(12);
-    expect(places.filter(p => p.place >= 9).map(p => p.place).sort((a, b) => a - b)).toEqual([9, 9, 11, 11]); // 결정전 패자 공동 9위, 남은 3위 두 명은 기록이 같아 공동 11위
+    expect(places.filter(p => p.place >= 9).map(p => p.place).sort((a, b) => a - b)).toEqual([9, 10, 11, 12]); // 기본 고유 순위(M1b): 결정전 패자·남은 3위도 예선 성적 → 저장된 추첨(LOT)으로 갈린다
   });
 });
 

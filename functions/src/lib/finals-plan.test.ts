@@ -38,6 +38,19 @@ function plan(t: Data, ms: Record<string, Data>, input = {}): FinalsPlan {
   return p;
 }
 
+describe("planFinals custom pairings (M1b)", () => {
+  it("places round 1 exactly as the wizard's custom pairings, padding with BYEs", () => {
+    const t = tour({
+      stages: [{ id: "q", type: "qualifying", groups: [{ id: "A" }, { id: "B" }, { id: "C" }] }, { id: "f", type: "finals" }],
+      finalsConfig: { bracketArrangement: "custom", customBracketPairings: [{ position: 0, slot1: "A1", slot2: "C2" }, { position: 1, slot1: "B1", slot2: "A2" }, { position: 2, slot1: "C1", slot2: "B2" }] },
+    });
+    const p = plan(t, groups(["A", "B", "C"]), { advancePerGroup: 2, includeThirdPlace: false, includeFifthToEighth: false, includeClassification: false });
+    const r1 = p.matches.map(m => m.match).filter(m => m.round === 1).sort((a, b) => Number(a.bracketPosition) - Number(b.bracketPosition));
+    expect(r1.map(m => [m.player1Id || null, m.player2Id || null])).toEqual([["a1", "c2"], ["b1", "a2"], ["c1", "b2"], [null, null]]);
+    expect(r1[0].roundLabel).toBe("8강");
+  });
+});
+
 describe("planFinals guards", () => {
   it("refuses when finals already exist (idempotent)", () => {
     const ms = { ...groups(["A", "B"]), x: { stageId: "f_3rd", status: "pending" } };

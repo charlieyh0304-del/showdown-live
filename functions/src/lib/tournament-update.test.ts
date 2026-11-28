@@ -13,6 +13,10 @@ describe("rankingConfigUpdate writes rules.finalRanking too (rules override lega
     const next = { ...cur, rules: { finalRanking: { ...cur.rules.finalRanking, thirdPlace: up["rules/finalRanking/thirdPlace"], fifthToEighthMatches: up["rules/finalRanking/fifthToEighthMatches"] } }, rankingMatchConfig: up.rankingMatchConfig };
     expect(resolveCompetitionRules(next).finalRanking).toMatchObject({ thirdPlace: "joint", fifthToEighthMatches: "simple" });
   });
+  it("writes the out-of-range policy to the rules layer (M1b) and ignores unknown values", () => {
+    expect(rankingConfigUpdate({}, { rankingUpTo: 8, outOfRange: "joint_round" })["rules/finalRanking/outOfRange"]).toBe("joint_round");
+    expect("rules/finalRanking/outOfRange" in rankingConfigUpdate({}, { outOfRange: "bogus" })).toBe(false);
+  });
   it("skips rules paths when the same update carries a whole rules object", () => {
     expect(Object.keys(rankingConfigUpdate({}, { thirdPlace: true }, true))).toEqual(["rankingMatchConfig"]);
   });

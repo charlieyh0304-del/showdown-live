@@ -52,6 +52,8 @@ export interface MatchLike {
   bracketPosition?: unknown;
   /** 흐름 단계 토너먼트 경기 키 (R1-M1, P3: shared/rules/progression.ts) */
   matchKey?: unknown;
+  /** 쌍방 불참(둘 다 부전패, 승자 없음, 둘 다 0점) */
+  doubleForfeit?: unknown;
 }
 
 const str = (v: unknown): string => (typeof v === 'string' ? v : '');
@@ -75,6 +77,8 @@ export interface ResultRecord {
   /** 승자 ID, 무승부면 null */
   winner: string | null;
   walkover: 'bye' | 'forfeit' | null;
+  /** 쌍방 불참: 둘 다 부전패 */
+  doubleForfeit?: boolean;
   setsA: number;
   setsB: number;
   ptsA: number;
@@ -87,15 +91,28 @@ export interface ResultContext {
   rules: CompetitionRules;
   scoringFor: (m: MatchLike) => ScoringRuleSet;
   purpose: CountPurpose;
+  /** 경기마다 부전승 집계 규칙 (단계별 'BYE를 11:0으로 넣기' 설정, M1b). 없으면 rules.walkover. */
+  walkoverFor?: (m: MatchLike) => CompetitionRules['walkover'];
 }
 
 /** 대회 노드로 결과 문맥을 만든다 (경기마다 스테이지 규칙 반영) */
 export function resultContextFor(tournament: TournamentLike | null | undefined, purpose: CountPurpose = 'standings', stageId?: string): ResultContext {
-  return {
-    rules: resolveCompetitionRules(tournament, stageId),
-    scoringFor: m => resolveMatchScoring(m, tournament),
-    purpose,
-  };
+  const rules = resolveCompetitionRules(tournament, stageId);
+  const ctx: ResultContext = { rules, scoringFor: m => resolveMatchScoring(m, tournament), purpose };
+  // 단계 없이 대회 전체를 볼 때(선수 통계 등): 단계마다 부전승 집계 설정이 다르면 경기의 단계 규칙을 쓴다
+  if (stageId === undefined) {
+    const stages = toList<Record<string, unknown>>(tournament?.stages).filter(s => s && typeof s === 'object');
+    if (stages.some(s => s.rules && typeof s.rules === 'object' && (s.rules as Record<string, unknown>).walkover)) {
+      const cache = new Map<string, CompetitionRules['walkover']>();
+      ctx.walkoverFor = m => {
+        const sid = str(m.stageId);
+        if (!sid) return rules.walkover;
+        if (!cache.has(sid)) cache.set(sid, resolveCompetitionRules(tournament, sid).walkover);
+        return cache.get(sid)!;
+      };
+    }
+  }
+  return ctx;
 }
 
 /** 완료된 경기 하나를 정규화한다. 집계 대상이 아니면 null. */
@@ -107,7 +124,12 @@ export function normalizeResult(m: MatchLike, ctx: ResultContext): ResultRecord 
   const real2 = isRealParticipantId(s2.id);
   if (!real1 && !real2) return null; // BYE-vs-BYE 또는 빈 경기
   const kind = walkoverKind(m);
-  if (!walkoverCounts(m, ctx.rules, ctx.purpose)) return null;
+  const wrules = ctx.walkoverFor ? { ...ctx.rules, walkover: ctx.walkoverFor(m) } : ctx.rules;
+  if (!walkoverCounts(m, wrules, ctx.purpose)) return null;
+  if (m.doubleForfeit === true && real1 && real2) {
+    // 쌍방 불참: 승자 없음, 둘 다 부전패(승점 forfeitLoss, 세트·점수 없음)
+    return { a: s1.id, b: s2.id, aName: s1.name, bName: s2.name, winner: null, walkover: 'forfeit', doubleForfeit: true, setsA: 0, setsB: 0, ptsA: 0, ptsB: 0, groupId: str(m.groupId), stageId: str(m.stageId) };
+  }
   if (!real1 || !real2) {
     // 상대가 없는 경기는 BYE일 때만 의미가 있다
     if (!isByeMatch(m)) return null;
@@ -221,7 +243,11 @@ export function aggregateStandings(
       row.setsLost += s.sa;
       row.pointsFor += s.pf;
       row.pointsAgainst += s.pa;
-      if (r.winner === null) {
+      if (r.doubleForfeit) {
+        row.losses++;
+        row.walkoverLosses++;
+        row.points += sp.forfeitLoss;
+      } else if (r.winner === null) {
         row.draws++;
         row.points += sp.draw;
       } else if (r.winner === s.id) {

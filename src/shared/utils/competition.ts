@@ -3,7 +3,8 @@
  * 부전승 세트, 본선 진출자·시드 배치, 미정 슬롯 설명을 한곳에서 만든다.
  */
 import type { Match, MatchType, SetScore, Tournament } from '../types';
-import { matchWinnerByRules, resolveCompetitionRules, resolveMatchScoring, setWinnerOf } from '../rules/competitionRules';
+import { matchWinnerByRules, resolveCompetitionRules, resolveMatchScoring, setWinnerOf, toList } from '../rules/competitionRules';
+import { customPairingOrder } from '../rules/progression';
 import { buildByeSets, buildRetirementSets, buildWalkoverSets, isRealParticipantId } from '../rules/walkover';
 import { resultContextFor } from '../rules/standings';
 import { selectQualifiers, type QualificationResult } from '../rules/qualification';
@@ -111,6 +112,14 @@ export function computeFinalsSeeding(
   const order = crossGroupSeedOrder(qualification.qualifiers, { avoidSameGroup: finalsRules.qualification.avoidSameGroupFirstRound });
   const size = nextPowerOfTwo(Math.max(2, order.length, opts.size ?? 0));
   const seeded = order.map((q, i) => ({ id: q.id, name: q.name, groupId: q.groupId, groupRank: q.groupRank, seed: i + 1, wildcard: q.wildcard }));
+  // 마법사의 직접 대진(A1 대 F2 …)이 있으면 그 자리 그대로 (M1b)
+  const qualStage = toList<Record<string, unknown>>(tournament?.stages).find(s => s && s.id === qualifyingStageId);
+  const groupIds = toList<Record<string, unknown>>(qualStage?.groups).map(g => (typeof g?.id === 'string' ? g.id : '')).filter(Boolean);
+  const custom = customPairingOrder(tournament, qualifyingStageId ?? '', seeded, groupIds);
+  if (custom) {
+    const n = nextPowerOfTwo(Math.max(size, custom.length));
+    return { qualification, slots: [...custom, ...Array(n - custom.length).fill(null)], size: n };
+  }
   return { qualification, slots: placeSeeds(seeded, size), size };
 }
 

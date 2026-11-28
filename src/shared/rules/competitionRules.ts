@@ -152,14 +152,24 @@ export interface TiebreakDecision {
 export interface FinalRankingRules {
   /** match: 3/4위전 결과로 3·4위. joint: 4강 패자 공동 3위(3/4위전이 없을 때도 이렇게 된다). */
   thirdPlace: 'match' | 'joint';
-  /** 5~8위(8강 패자): 공동 5위 또는 예선 성적순 */
+  /**
+   * 5~8위(8강 패자) 중 경기로 갈리지 않는 사람: qualifying_record = 예선 성적 → 동률 결정 → 저장된 추첨으로 고유 순위(기본, M1b),
+   * joint = 공동 5위 (선택)
+   */
   fifthToEighth: 'joint' | 'qualifying_record';
-  /** 9위 이하(16강 이전 패자) */
+  /** 9위 이하(16강 이전 패자): 위와 같은 정책 (기본 고유 순위) */
   lowerPlaces: 'joint' | 'qualifying_record';
   /** 순위결정전(5/6위전 등)이 있으면 그 결과를 쓴다 */
   placementMatches: boolean;
-  /** N위까지만 표시 (0 = 제한 없음) */
+  /** N위까지 경기로 순위를 정한다 (0 = 전원). 범위 밖 순위 결정 단계는 경기를 만들지 않는다. */
   rankingUpTo: number;
+  /**
+   * 범위(rankingUpTo) 밖 참가자 (M1b)
+   * - unranked: 순위 없음 (도달 라운드만 표시: "16강 탈락", "예선 탈락")
+   * - joint_round: 같은 라운드 탈락자 공동 순위
+   * - record: 예선 성적순 고유 순위
+   */
+  outOfRange: OutOfRangePolicy;
   /**
    * 5~8위 결정전 대진 (본선 생성기가 8강 패자로 만든다, docs/05 B4)
    * - none: 만들지 않음 (fifthToEighth 정책으로 순위)
@@ -173,6 +183,9 @@ export interface FinalRankingRules {
   /** 순위 결정전 리그 한 티어의 인원 */
   classificationGroupSize: number;
 }
+
+export type OutOfRangePolicy = 'unranked' | 'joint_round' | 'record';
+export const OUT_OF_RANGE_POLICIES: readonly OutOfRangePolicy[] = ['unranked', 'joint_round', 'record'];
 
 export type FifthToEighthFormat = 'none' | 'simple' | 'full' | 'round_robin';
 export const FIFTH_TO_EIGHTH_FORMATS: readonly FifthToEighthFormat[] = ['none', 'simple', 'full', 'round_robin'];
@@ -306,8 +319,8 @@ export const DEFAULT_COMPETITION_RULES: CompetitionRules = {
   walkover: { setScore: null, byeCountsAsWalkover: true, countInStandings: true, countInPlayerStats: true },
   tiebreak: { criteria: DEFAULT_TIEBREAK_CRITERIA, headToHeadMode: 'recursive', unresolved: 'admin_decision' },
   finalRanking: {
-    thirdPlace: 'match', fifthToEighth: 'joint', lowerPlaces: 'joint', placementMatches: true, rankingUpTo: 0,
-    fifthToEighthMatches: 'none', classificationGroups: false, classificationGroupSize: 4,
+    thirdPlace: 'match', fifthToEighth: 'qualifying_record', lowerPlaces: 'qualifying_record', placementMatches: true, rankingUpTo: 0,
+    outOfRange: 'unranked', fifthToEighthMatches: 'none', classificationGroups: false, classificationGroupSize: 4,
   },
   qualification: { perGroup: 2, wildcards: 0, avoidSameGroupFirstRound: true },
   retirement: { mode: 'keep_played' },
@@ -565,6 +578,7 @@ export function applyRulesLayer(base: CompetitionRules, layer: unknown): Competi
     out.finalRanking.placementMatches = pickBool(fr.placementMatches, out.finalRanking.placementMatches);
     const upTo = finiteNum(fr.rankingUpTo);
     if (upTo !== undefined && upTo >= 0) out.finalRanking.rankingUpTo = upTo;
+    out.finalRanking.outOfRange = pickEnum(fr.outOfRange, OUT_OF_RANGE_POLICIES, out.finalRanking.outOfRange);
     out.finalRanking.fifthToEighthMatches = pickEnum(fr.fifthToEighthMatches, FIFTH_TO_EIGHTH_FORMATS, out.finalRanking.fifthToEighthMatches);
     out.finalRanking.classificationGroups = pickBool(fr.classificationGroups, out.finalRanking.classificationGroups);
     const groupSize = posNum(fr.classificationGroupSize);

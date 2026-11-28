@@ -18,11 +18,18 @@ import { describeFlowText, issueText } from '@shared/utils/flowText';
 import { showConfirm } from '@shared/utils/confirm';
 import type { Match, Tournament } from '@shared/types';
 import RefEditor from './RefEditor';
+import StageExtras from './StageExtras';
+import QuickBuildPanel from './QuickBuildPanel';
+import GroupDrawPanel from './GroupDrawPanel';
+import { resolveCompetitionRules } from '@shared/rules/competitionRules';
 import {
   addGroup,
   addStage,
   applyGroupsPreset,
-  applyKnockoutCross,
+  applyKnockoutSeeding,
+  applyQuickBuild,
+  KNOCKOUT_SEEDINGS,
+  type KnockoutSeeding,
   applySeededGroups,
   applySeededKnockout,
   applyTemplate,
@@ -49,14 +56,15 @@ import {
 export interface StageFlowEditorProps {
   tournament: Tournament;
   matches: Match[];
-  participants: Array<{ id: string; name: string }>;
+  participants: Array<{ id: string; name: string; affiliation?: string }>;
   updateTournament: (data: Record<string, unknown>) => Promise<boolean | void>;
+  isTeam?: boolean;
 }
 
 const safeId = (s: string) => s.replace(/[^A-Za-z0-9_-]/g, '_');
 const BRACKET_SIZES = [2, 4, 8, 16, 32, 64, 128];
 
-export default function StageFlowEditor({ tournament, matches, participants, updateTournament }: StageFlowEditorProps) {
+export default function StageFlowEditor({ tournament, matches, participants, updateTournament, isTeam = false }: StageFlowEditorProps) {
   const { t } = useTranslation();
   const k = 'admin.stageFlow';
   const saved = useMemo(() => flowStagesOf(tournament), [tournament]);
@@ -67,8 +75,10 @@ export default function StageFlowEditor({ tournament, matches, participants, upd
   const [template, setTemplate] = useState<FlowTemplateId>('european');
   const [seeds, setSeeds] = useState<Record<string, Record<string, { seed: string; slot: string }>>>({});
   const [seedMode, setSeedMode] = useState<Record<string, 'standard' | 'custom'>>({});
-  const [presetOpts, setPresetOpts] = useState<Record<string, { source: string; perGroup: number; wildcards: number; from: number; to: number; mode: GroupsPresetMode }>>({});
+  const [presetOpts, setPresetOpts] = useState<Record<string, { source: string; perGroup: number; wildcards: number; minGroupSize: number; seeding: KnockoutSeeding; from: number; to: number; mode: GroupsPresetMode }>>({});
   const [lotSeed, setLotSeed] = useState<string>(tournament.drawSeed || '');
+  /** 빠른 구성에서 고른 순위 산출 범위 (저장 전, null = 대회 규칙 그대로) */
+  const [draftUpTo, setDraftUpTo] = useState<number | null>(null);
   const [pendingFocus, setPendingFocus] = useState<string | null>(null);
   const summaryRef = useRef<HTMLDivElement>(null);
 
@@ -80,10 +90,12 @@ export default function StageFlowEditor({ tournament, matches, participants, upd
     setPendingFocus(null);
   }, [pendingFocus]);
 
-  const issues = useMemo(() => validateFlow(draft), [draft]);
+  const savedRange = useMemo(() => resolveCompetitionRules(tournament).finalRanking, [tournament]);
+  const range = useMemo(() => (draftUpTo === null ? savedRange : { ...savedRange, rankingUpTo: draftUpTo }), [savedRange, draftUpTo]);
+  const issues = useMemo(() => validateFlow(draft, { rankingUpTo: range.rankingUpTo }), [draft, range.rankingUpTo]);
   const errors = issues.filter(i => i.severity === 'error');
   const warnings = issues.filter(i => i.severity === 'warning');
-  const summary = useMemo(() => describeFlowText(draft, t), [draft, t]);
+  const summary = useMemo(() => describeFlowText(draft, t, undefined, { rankingUpTo: range.rankingUpTo, outOfRange: range.outOfRange }), [draft, t, range.rankingUpTo, range.outOfRange]);
   const names = useMemo(() => new Map(participants.map(p => [p.id, p.name])), [participants]);
   // 저장된 단계 기준: 초안에서 빠진 단계도 경기가 있으면 지우지 못하게 한다(기존 예선의 stageId 없는 경기 포함)
   const stagesWithMatches = useMemo(() => stagesWithMatchesOf(saved, matches), [saved, matches]);
@@ -108,14 +120,16 @@ export default function StageFlowEditor({ tournament, matches, participants, upd
       setAnnouncement(t(`${k}.stageHasMatches`, { stage: draft.find(s => s.id === merged.stageId)?.name ?? merged.stageId }));
       return;
     }
-    const ok = await updateTournament({ stages: merged.stages, ...(lotSeed ? { drawSeed: lotSeed } : {}) });
+    const upToChanged = draftUpTo !== null && draftUpTo !== savedRange.rankingUpTo;
+    const ok = await updateTournament({ stages: merged.stages, ...(lotSeed ? { drawSeed: lotSeed } : {}), ...(upToChanged ? { 'rules/finalRanking/rankingUpTo': draftUpTo } : {}) });
     if (ok === false) { setAnnouncement(t('common.write.tournamentConflict')); return; }
     setDirty(false);
+    setDraftUpTo(null);
     setShowErrors(false);
     setAnnouncement(t(`${k}.saved`, { count: draft.length }));
   };
 
-  const reset = () => { setDraft(saved); setDirty(false); setShowErrors(false); setAnnouncement(t(`${k}.reverted`)); };
+  const reset = () => { setDraft(saved); setDraftUpTo(null); setDirty(false); setShowErrors(false); setAnnouncement(t(`${k}.reverted`)); };
 
   const onTemplate = async () => {
     if (draft.some(s => s.flow && !usesRegisteredGroups(s)) && !(await showConfirm({ message: t(`${k}.templateConfirm`) }))) return;
@@ -134,7 +148,7 @@ export default function StageFlowEditor({ tournament, matches, participants, upd
 
   const optsOf = (s: FlowStage) => {
     const earlierWithGroups = draft.filter(x => x.order < s.order && x.groups.length > 0);
-    return presetOpts[s.id] ?? { source: earlierWithGroups.at(-1)?.id ?? '', perGroup: 2, wildcards: 0, from: 1, to: 2, mode: 'cross' as GroupsPresetMode };
+    return presetOpts[s.id] ?? { source: earlierWithGroups.at(-1)?.id ?? '', perGroup: 2, wildcards: 0, minGroupSize: 0, seeding: 'standard' as KnockoutSeeding, from: 1, to: 2, mode: 'cross' as GroupsPresetMode };
   };
   const setOpts = (s: FlowStage, patch: Partial<ReturnType<typeof optsOf>>) => setPresetOpts(p => ({ ...p, [s.id]: { ...optsOf(s), ...patch } }));
 
@@ -196,6 +210,15 @@ export default function StageFlowEditor({ tournament, matches, participants, upd
         </div>
       </fieldset>
 
+      <QuickBuildPanel disabled={false} rankingUpTo={range.rankingUpTo} onApply={async input => {
+        if (draft.some(s => s.flow && !usesRegisteredGroups(s)) && !(await showConfirm({ message: t(`${k}.templateConfirm`) }))) return;
+        const next = applyQuickBuild(draft, { ...input, names: { knockout: t(`${k}.templateNames.knockout`), range: t(`${k}.extras.rangeName`) } });
+        if (!next) { setAnnouncement(t(`${k}.templateNeedsGroups`)); return; }
+        // 고른 순위 산출 범위도 흐름과 함께 저장한다(챗봇 define_stage_flow와 같게)
+        setDraftUpTo(input.rankingUpTo ?? 0);
+        edit(next, t(`${k}.quick.applied`, { count: next.length }));
+      }} />
+
       <ol className="space-y-4" aria-label={t(`${k}.stagesList`)}>
         {draft.map((s, si) => {
           const sid = safeId(s.id);
@@ -243,6 +266,9 @@ export default function StageFlowEditor({ tournament, matches, participants, upd
                 </div>
 
                 {registered && <p className="text-sm text-gray-300">{t(`${k}.registeredGroups`, { groups: s.groups.map(g => g.name).join(', ') || t(`${k}.noGroups`) })}</p>}
+                {registered && s.type === 'qualifying' && participants.length > 0 && (
+                  <GroupDrawPanel tournament={tournament} participants={participants} isTeam={isTeam} locked={locked} updateTournament={updateTournament} />
+                )}
 
                 {/* 순위 범위 */}
                 <div className="flex flex-wrap gap-2 items-end">
@@ -263,7 +289,7 @@ export default function StageFlowEditor({ tournament, matches, participants, upd
                         <input id={`flow-${sid}-to`} type="number" min={f.places.from} className="input w-full" value={f.places.to}
                           onChange={e => edit(patchFlow(draft, si, { places: { from: f.places!.from, to: Math.max(f.places!.from, Number(e.target.value) || 1) } }))} />
                       </div>
-                      {f.generator === 'round_robin' && (
+                      {(
                         <div className="min-w-48">
                           <label htmlFor={`flow-${sid}-policy`} className="block text-sm font-semibold">{t(`${k}.placesPolicy`)}</label>
                           <select id={`flow-${sid}-policy`} className="input w-full" value={f.placesPolicy ?? 'record'} onChange={e => edit(patchFlow(draft, si, { placesPolicy: e.target.value === 'joint' ? 'joint' : 'record' }))}>
@@ -275,6 +301,10 @@ export default function StageFlowEditor({ tournament, matches, participants, upd
                     </>
                   )}
                 </div>
+
+                {f && !registered && (
+                  <StageExtras draft={draft} index={si} earlier={earlier} participants={participants} locked={locked} idBase={`flow-${sid}-x`} upTo={range.rankingUpTo} edit={edit} />
+                )}
 
                 {/* 토너먼트 */}
                 {f?.generator === 'knockout' && (
@@ -317,8 +347,18 @@ export default function StageFlowEditor({ tournament, matches, participants, upd
                             <label htmlFor={`flow-${sid}-pwc`} className="block text-sm font-semibold">{t(`${k}.wildcards`)}</label>
                             <input id={`flow-${sid}-pwc`} type="number" min={0} className="input w-full" value={o.wildcards} onChange={e => setOpts(s, { wildcards: Math.max(0, Number(e.target.value) || 0) })} />
                           </div>
+                          <div className="w-32">
+                            <label htmlFor={`flow-${sid}-pmin`} className="block text-sm font-semibold">{t(`${k}.wcMinGroup`)}</label>
+                            <input id={`flow-${sid}-pmin`} type="number" min={0} className="input w-full" value={o.minGroupSize} onChange={e => setOpts(s, { minGroupSize: Math.max(0, Number(e.target.value) || 0) })} />
+                          </div>
+                          <div className="min-w-52">
+                            <label htmlFor={`flow-${sid}-pseed`} className="block text-sm font-semibold">{t(`${k}.seeding`)}</label>
+                            <select id={`flow-${sid}-pseed`} className="input w-full" value={o.seeding} onChange={e => setOpts(s, { seeding: e.target.value as KnockoutSeeding })}>
+                              {KNOCKOUT_SEEDINGS.map(m => <option key={m} value={m}>{t(`${k}.seedings.${m}`)}</option>)}
+                            </select>
+                          </div>
                           <button type="button" className="btn btn-secondary" disabled={locked || !o.source}
-                            onClick={() => edit(applyKnockoutCross(draft, si, { sourceStageId: o.source, perGroup: o.perGroup, wildcards: o.wildcards, avoidSameGroup: true }), t(`${k}.presetApplied`, { name: s.name }))}>
+                            onClick={() => edit(applyKnockoutSeeding(draft, si, { sourceStageId: o.source, perGroup: o.perGroup, wildcards: o.wildcards, minGroupSize: o.minGroupSize || undefined, seeding: o.seeding, ...(o.seeding === 'pots' ? { drawSeed: ensureLot() } : {}) }), t(`${k}.presetApplied`, { name: s.name }))}>
                             {t(`${k}.applyCross`)}
                           </button>
                         </div>
@@ -344,7 +384,7 @@ export default function StageFlowEditor({ tournament, matches, participants, upd
                         const label = t(`${k}.koSlot`, { n: i + 1, match: Math.floor(i / 2) + 1 });
                         return (
                           <li key={i} className={i % 2 === 0 ? 'pt-2 border-t border-gray-700' : ''}>
-                            <RefEditor earlier={earlier} value={ref} idBase={`flow-${sid}-${safeId(slotKeyOf(KO_DEST, i))}`} label={label} participants={participants} allowBye disabled={locked}
+                            <RefEditor earlier={earlier} value={ref} idBase={`flow-${sid}-${safeId(slotKeyOf(KO_DEST, i))}`} label={label} participants={participants} allowBye disabled={locked} pots={f.pots}
                               onChange={r => edit(setRef(draft, si, KO_DEST, i, r))} />
                           </li>
                         );

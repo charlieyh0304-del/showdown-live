@@ -155,6 +155,7 @@ export default function CompetitionRulesEditor({
       'finalRanking.thirdPlace': { match: 'finalRanking.thirdMatch', joint: 'finalRanking.thirdJoint' },
       'finalRanking.fifthToEighth': { joint: 'finalRanking.joint', qualifying_record: 'finalRanking.qualifyingRecord' },
       'finalRanking.lowerPlaces': { joint: 'finalRanking.joint', qualifying_record: 'finalRanking.qualifyingRecord' },
+      'finalRanking.outOfRange': { unranked: 'finalRanking.outOfRangeUnranked', joint_round: 'finalRanking.outOfRangeJoint', record: 'finalRanking.outOfRangeRecord' },
       'retirement.mode': { keep_played: 'walkover.retirementKeep', as_walkover: 'walkover.retirementVoid', as_recorded: 'walkover.retirementRecorded' },
       'teamComposition.substitutionReasons': { technical_medical: 'team.reasonsTechMedical', any: 'team.reasonsAny' },
       'teamComposition.noSubstituteInjury': { retirement: 'team.injuryRetirement', manual: 'team.injuryManual' },
@@ -799,7 +800,7 @@ export default function CompetitionRulesEditor({
       )}
 
       {/* 최종 순위 */}
-      {shown('finalRanking.thirdPlace', 'finalRanking.fifthToEighth', 'finalRanking.placementMatches', 'finalRanking.lowerPlaces', 'finalRanking.rankingUpTo') && (
+      {shown('finalRanking.thirdPlace', 'finalRanking.fifthToEighth', 'finalRanking.placementMatches', 'finalRanking.lowerPlaces', 'finalRanking.rankingUpTo', 'finalRanking.outOfRange') && (
       <fieldset className="card space-y-4">
         <legend className="text-xl font-bold">{t('admin.rulesEditor.finalRanking.legend')}</legend>
         {renderRadios({ path: "finalRanking.thirdPlace", legend: t('admin.rulesEditor.finalRanking.thirdLegend'), current: eff.finalRanking.thirdPlace, options: [
@@ -818,6 +819,11 @@ export default function CompetitionRulesEditor({
             { value: 'qualifying_record', label: t('admin.rulesEditor.finalRanking.qualifyingRecord') },
           ], onSelect: v => set('finalRanking.lowerPlaces', v) })}
         {renderNumber({ path: "finalRanking.rankingUpTo", label: t('admin.rulesEditor.finalRanking.rankingUpTo'), help: t('admin.rulesEditor.finalRanking.rankingUpToHelp'), min: 0, max: 512 })}
+        {renderRadios({ path: "finalRanking.outOfRange", legend: t('admin.rulesEditor.finalRanking.outOfRangeLegend'), current: eff.finalRanking.outOfRange, options: [
+            { value: 'unranked', label: t('admin.rulesEditor.finalRanking.outOfRangeUnranked') },
+            { value: 'joint_round', label: t('admin.rulesEditor.finalRanking.outOfRangeJoint') },
+            { value: 'record', label: t('admin.rulesEditor.finalRanking.outOfRangeRecord') },
+          ], onSelect: v => set('finalRanking.outOfRange', v) })}
       </fieldset>
       )}
 

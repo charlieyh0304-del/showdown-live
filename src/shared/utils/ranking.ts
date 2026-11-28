@@ -12,7 +12,7 @@ import { resultContextFor, type ResultContext } from '../rules/standings';
 import { rankMatches, selectQualifiers, splitByGroup, type QualificationResult } from '../rules/qualification';
 import type { UnresolvedTie } from '../rules/tiebreak';
 import { isRealParticipantId } from '../rules/walkover';
-import { finalPlacementsFor } from '../rules/finalRanking';
+import { finalRankingFor, type Reached } from '../rules/finalRanking';
 import { usesFlow } from '../rules/progression';
 import type { RankingResult } from '../rules/tiebreak';
 import type { CountPurpose } from '../rules/walkover';
@@ -167,6 +167,8 @@ export interface FinalRankingRow {
   joint: boolean;
   /** 동률 규칙으로 풀리지 않아 관리자 결정이 필요 */
   unresolved: boolean;
+  /** 순위 없음 (순위 산출 범위 밖: 도달 라운드 / 불참) — M1b */
+  unranked?: { reason: 'out_of_range' | 'dnp'; reached: Reached };
 }
 
 /**
@@ -176,7 +178,9 @@ export interface FinalRankingRow {
  */
 export function finalRankingRows(matches: Match[], tournament?: Partial<RankingTournament> | null): FinalRankingRow[] {
   const ctx = rankingContext(tournament);
-  const placements = finalPlacementsFor(matches, tournament);
+  const view = finalRankingFor(matches, tournament);
+  const placements = view.placements;
+  const unranked = new Map(view.unranked.map(u => [u.id, u]));
   const ranking = rankMatches(matches, ctx).ranked.filter(r => r.row.played > 0);
   const statsOf = new Map(ranking.map(r => [r.row.id, r.row]));
   const toRow = (id: string, name: string, place: number | null, joint: boolean, unresolved: boolean): FinalRankingRow => {
@@ -190,6 +194,10 @@ export function finalRankingRows(matches: Match[], tournament?: Partial<RankingT
   };
   const rows = placements.map(p => toRow(p.id, p.name, p.place, p.joint, !!p.unresolved));
   const placed = new Set(rows.map(r => r.id));
-  for (const r of ranking) if (!placed.has(r.row.id)) rows.push(toRow(r.row.id, r.row.name, null, false, false));
+  for (const r of ranking) {
+    if (placed.has(r.row.id)) continue;
+    const u = unranked.get(r.row.id);
+    rows.push({ ...toRow(r.row.id, r.row.name, null, false, false), ...(u ? { unranked: { reason: u.reason, reached: u.reached } } : {}) });
+  }
   return rows;
 }

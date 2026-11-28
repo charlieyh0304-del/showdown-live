@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { finalRankingRows, qualifierMarks, type FinalRankingRow, type RankingTournament } from '@shared/utils/ranking';
 import type { Match } from '@shared/types';
 import GroupRankingTable from './GroupRankingTable';
+import { unrankedLabel } from '@shared/utils/flowText';
 
 type RulesTournament = Partial<RankingTournament> | null | undefined;
 
@@ -10,7 +11,7 @@ type RulesTournament = Partial<RankingTournament> | null | undefined;
 function usePlaceLabel() {
   const { t } = useTranslation();
   return (r: FinalRankingRow): string => {
-    if (r.place === null) return t('common.competitionRules.pendingPlace');
+    if (r.place === null) return r.unranked ? unrankedLabel(r.unranked, t) : t('common.competitionRules.pendingPlace');
     return r.joint ? t('common.competitionRules.jointPlace', { place: r.place }) : String(r.place);
   };
 }

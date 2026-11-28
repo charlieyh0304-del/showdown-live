@@ -4,7 +4,7 @@
  * 여기서는 DB 읽기/쓰기만 한다.
  */
 import { db } from "../db-helpers";
-import { isTeamType, toList } from "../shared/rules/competitionRules";
+import { isObject, isTeamType, toList } from "../shared/rules/competitionRules";
 import {
   checkOverride,
   createFlowContext,
@@ -18,10 +18,13 @@ import {
   type FlowStage,
 } from "../shared/rules/progression";
 import { destinationHasMatches } from "../shared/rules/flowGenerate";
-import { flowPlacements } from "../shared/rules/finalRanking";
+import { finalRankingFor, genderAwards, placeOverridesOf, qualifyingOrderFrom } from "../shared/rules/finalRanking";
+import { resolveCompetitionRules } from "../shared/rules/competitionRules";
+import { resultContextFor } from "../shared/rules/standings";
+import { drawGroups, evenGroupSizes, parseGroupPosition, parseRankingList, toStoredGroups } from "../shared/rules/flowDraw";
 import { makeSeed } from "../shared/rules/rng";
 import type { MatchLike } from "../shared/rules/standings";
-import { applySeeds, flowErrors, mergeStages, normalizeFlowInput, templateStages, type SeedInput } from "../lib/stage-flow-plan";
+import { applySeeds, flowErrors, mergeStages, normalizeFlowInput, quickStages, templateStages, type SeedInput } from "../lib/stage-flow-plan";
 import { generateReadyFlowStages } from "../lib/flow-advance";
 import { createFlowStore } from "../flow-store";
 
@@ -36,11 +39,20 @@ async function load(tid: string): Promise<{ tour: Data; matches: Array<MatchLike
   return { tour: t.val() as Data, matches: Object.entries(all).map(([id, x]) => ({ id, ...x })) };
 }
 
-async function participants(tid: string, tour: Data): Promise<Array<{ id: string; name: string }>> {
+async function participants(tid: string, tour: Data): Promise<Array<{ id: string; name: string; affiliation?: string; gender?: string }>> {
   const path = isTeamType(tour.type) ? `teams/${tid}` : `tournamentPlayers/${tid}`;
   const snap = await db.ref(path).once("value");
   const val = (snap.exists() ? snap.val() : {}) as Record<string, Data>;
-  return Object.entries(val).map(([id, p]) => ({ id: str(p.id) || id, name: str(p.name) || id }));
+  return Object.entries(val).map(([id, p]) => ({
+    id: str(p.id) || id, name: str(p.name) || id,
+    ...(str(p.club) || str(p.region) ? { affiliation: str(p.club) || str(p.region) } : {}),
+    ...(str(p.gender) ? { gender: str(p.gender) } : {}),
+  }));
+}
+
+/** 흐름 변경 기록 (tournaments/{tid}/flowAudit): 자리 수정·순위 이동·불참·결과 뒤 매핑 수정 */
+async function audit(tid: string, entry: Data): Promise<void> {
+  await db.ref(`tournaments/${tid}/flowAudit`).push({ ...entry, at: Date.now(), by: "chatbot" });
 }
 
 function stageStatus(tour: Data, matches: MatchLike[]) {
@@ -63,12 +75,29 @@ export async function getStageFlow(input: Data): Promise<string> {
   const data = await load(tid);
   if (!data) return JSON.stringify({ error: "대회를 찾을 수 없습니다.", code: "not_found" });
   const stages = flowStagesOf(data.tour);
+  const fr = resolveCompetitionRules(data.tour).finalRanking;
+  const view = finalRankingFor(data.matches, data.tour);
+  let awards: unknown;
+  if (isObject(input.genderAwards)) {
+    // 혼성 부 성별 시상: 성별마다 최고 순위 + 나머지 통합
+    const people = await participants(tid, data.tour);
+    const genderOf = new Map(people.map(p => [p.id, p.gender ?? ""]));
+    const ga = input.genderAwards as Data;
+    const genders = [...new Set(people.map(p => p.gender).filter((g): g is string => !!g))];
+    awards = genderAwards(view.placements, id => genderOf.get(id), genders, {
+      separateTop: typeof ga.separateTop === "number" ? ga.separateTop : 1, combined: typeof ga.combined === "number" ? ga.combined : 2,
+    }, qualifyingOrderFrom(data.matches, resultContextFor(data.tour)), new Map(people.map(p => [p.id, p.name])));
+  }
   return JSON.stringify({
-    summary: describeFlow(stages),
+    summary: describeFlow(stages, undefined, undefined, { rankingUpTo: fr.rankingUpTo, outOfRange: fr.outOfRange }),
+    rankingUpTo: fr.rankingUpTo, outOfRange: fr.outOfRange,
+    unranked: view.unranked.map(u => ({ name: u.name, reason: u.reason, reachedStage: u.reached.stageName ?? "", reachedRound: u.reached.round })),
+    placeOverrides: placeOverridesOf(data.tour),
+    ...(awards ? { genderAwards: awards } : {}),
     stages: stages.map(s => ({ id: s.id, name: s.name, type: s.type, groups: s.groups.map(g => ({ id: g.id, name: g.name })), flow: s.flow })),
     issues: validateFlow(stages),
     status: stageStatus(data.tour, data.matches),
-    finalPlacements: flowPlacements(data.matches, data.tour).map(p => ({ place: p.place, name: p.name, joint: p.joint })),
+    finalPlacements: view.placements.map(p => ({ place: p.place, name: p.name, joint: p.joint, ...(p.unresolved ? { unresolved: true } : {}), basis: p.basis })),
   });
 }
 
@@ -79,7 +108,11 @@ export async function defineStageFlow(input: Data): Promise<string> {
   const existing = flowStagesOf(data.tour);
   const idPrefix = `fs${Date.now().toString(36)}`;
   let stages: FlowStage[];
-  if (str(input.template)) {
+  if (str(input.template) === "quick") {
+    const r = quickStages(data.tour, input, idPrefix);
+    if ("error" in r) return JSON.stringify({ error: r.error, code: "invalid_template" });
+    stages = r.stages;
+  } else if (str(input.template)) {
     const r = templateStages(data.tour, str(input.template), {
       idPrefix,
       perGroup: typeof input.perGroup === "number" ? input.perGroup : undefined,
@@ -100,6 +133,17 @@ export async function defineStageFlow(input: Data): Promise<string> {
   const merged = mergeStages(data.tour.stages, stages, withMatches);
   if ("error" in merged) return JSON.stringify(merged);
   await db.ref(`tournaments/${tid}/stages`).set(merged.stages);
+  // 조건부 추첨(포트) 단계는 추첨 seed가 있어야 대진이 정해진다: 단계·대회 어디에도 없으면 지금 만들어 저장한다
+  const needsSeed = stages.some(st => (st.flow?.slots ?? []).some(r => r.kind === "draw") && !st.flow?.draw?.seed);
+  if (needsSeed && !str(data.tour.drawSeed)) await db.ref(`tournaments/${tid}/drawSeed`).set(makeSeed(Date.now(), Math.random()));
+  // 순위 산출 범위·범위 밖 처리 (대회 규칙)
+  const frUpdate: Data = {};
+  if (typeof input.rankingUpTo === "number" && input.rankingUpTo >= 0) frUpdate.rankingUpTo = Math.floor(input.rankingUpTo);
+  if (input.outOfRange === "unranked" || input.outOfRange === "joint_round" || input.outOfRange === "record") frUpdate.outOfRange = input.outOfRange;
+  if (Object.keys(frUpdate).length > 0) await db.ref(`tournaments/${tid}/rules/finalRanking`).update(frUpdate);
+  // 경기가 이미 있는 단계를 고쳤으면(결과 뒤 순위 매핑 수정) 기록을 남긴다
+  const touched = stages.filter(st => withMatches.has(st.id)).map(st => st.id);
+  if (touched.length > 0) await audit(tid, { kind: "flow_edit_after_results", stageIds: touched });
   return JSON.stringify({
     success: true,
     summary: describeFlow(stages),
@@ -190,6 +234,7 @@ export async function overrideFlowSlot(input: Data): Promise<string> {
   const path = `tournaments/${tid}/flowOverrides/${stage.id}/${slotKey}`;
   if (input.reset === true) {
     await db.ref(path).remove();
+    await audit(tid, { kind: "slot_reset", stageId: stage.id, slotKey });
     return JSON.stringify({ success: true, message: "자리를 규칙 결과로 되돌렸습니다." });
   }
   const people = await participants(tid, data.tour);
@@ -199,5 +244,76 @@ export async function overrideFlowSlot(input: Data): Promise<string> {
   if (issue) return JSON.stringify({ error: `자리를 바꿀 수 없습니다: ${issue}`, code: issue });
   const name = people.find(p => p.id === pid)?.name || "";
   await db.ref(path).set({ id: pid, name, at: Date.now() });
+  await audit(tid, { kind: "slot_override", stageId: stage.id, slotKey, participantId: pid, participantName: name });
   return JSON.stringify({ success: true, slotKey, participant: name || "부전승" });
+}
+
+/** 예선 조 편성 추첨 (제약: 고정 자리, 순위표 스네이크, 같은 소속 분리) */
+export async function drawGroupsTool(input: Data): Promise<string> {
+  const tid = str(input.tournamentId);
+  const data = await load(tid);
+  if (!data) return JSON.stringify({ error: "대회를 찾을 수 없습니다.", code: "not_found" });
+  const rawStages = toList<Data>(data.tour.stages).filter(x => x && typeof x === "object");
+  const qi = rawStages.findIndex(x => x.type === "qualifying");
+  if (qi < 0) return JSON.stringify({ error: "예선(조별) 단계가 없습니다.", code: "no_qualifying" });
+  const qual = rawStages[qi];
+  const withMatches = stagesWithMatchesOf(flowStagesOf(data.tour), data.matches);
+  if (withMatches.has(str(qual.id))) return JSON.stringify({ error: "예선 경기가 이미 있어 조 편성을 바꾸지 않습니다.", code: "stage_has_matches" });
+  const people = await participants(tid, data.tour);
+  const idOf = (v: unknown) => { const x = str(v); return people.find(p => p.id === x)?.id ?? people.find(p => p.name === x)?.id ?? ""; };
+  let ranking: string[] = toList<unknown>(input.ranking).map(idOf).filter(Boolean);
+  let affiliations: Record<string, string> = {};
+  let unknown: string[] = [];
+  if (str(input.rankingText)) {
+    const parsed = parseRankingList(str(input.rankingText), people);
+    ranking = parsed.order;
+    affiliations = parsed.affiliations;
+    unknown = parsed.unknown;
+  }
+  const sizes = Array.isArray(input.groupSizes) ? toList<unknown>(input.groupSizes).map(n => Math.max(0, Math.floor(Number(n) || 0)))
+    : evenGroupSizes(people.length, typeof input.groupCount === "number" ? input.groupCount : 2);
+  const fixed = toList<Data>(input.fixed).filter(f => f && typeof f === "object").map(f => {
+    const gp = parseGroupPosition(`${str(f.group)}${typeof f.position === "number" ? f.position : 1}`);
+    return gp ? { id: idOf(f.participantId) || idOf(f.name), ...gp } : null;
+  }).filter((f): f is { id: string; group: number; position: number } => !!f && !!f.id);
+  const lotSeed = str(input.lotSeed) || str(data.tour.drawSeed) || makeSeed(Date.now(), Math.random());
+  const result = drawGroups({
+    entrants: people.map(p => ({ id: p.id, name: p.name, affiliation: affiliations[p.id] || p.affiliation })),
+    groupSizes: sizes, fixed, ranking, ...(typeof input.seedCount === "number" ? { seedCount: input.seedCount } : {}),
+    avoidSameAffiliation: input.avoidSameAffiliation === true, lotSeed,
+  });
+  const groups = toStoredGroups(result, str(qual.id), isTeamType(data.tour.type));
+  const next = rawStages.map((x, i) => (i === qi ? { ...x, groups } : x));
+  await db.ref(`tournaments/${tid}`).update({ stages: next, drawSeed: lotSeed });
+  await audit(tid, { kind: "group_draw", lotSeed, fixed: fixed.length, ranking: ranking.length, avoidSameAffiliation: input.avoidSameAffiliation === true });
+  const nameOf = new Map(people.map(p => [p.id, p.name]));
+  return JSON.stringify({
+    success: true, lotSeed, issues: result.issues, unknownNames: unknown,
+    groups: groups.map(g => ({ name: g.name, members: [...g.playerIds, ...g.teamIds].map(id => nameOf.get(id) || id) })),
+  });
+}
+
+/** 관리자 순위 이동 / 불참(DNP) */
+export async function setFinalPlace(input: Data): Promise<string> {
+  const tid = str(input.tournamentId);
+  const data = await load(tid);
+  if (!data) return JSON.stringify({ error: "대회를 찾을 수 없습니다.", code: "not_found" });
+  const people = await participants(tid, data.tour);
+  const pid = str(input.participantId) || people.find(p => p.name === str(input.participantName))?.id || "";
+  if (!pid) return JSON.stringify({ error: "participantId 또는 participantName이 필요합니다.", code: "invalid_input" });
+  const note = str(input.note);
+  if (typeof input.dnp === "boolean") {
+    await db.ref(`tournaments/${tid}/dnp/${pid}`).set(input.dnp ? true : null);
+    await audit(tid, { kind: input.dnp ? "dnp_set" : "dnp_clear", participantId: pid, ...(note ? { note } : {}) });
+  }
+  if (input.reset === true) {
+    await db.ref(`tournaments/${tid}/placeOverrides/${pid}`).remove();
+    await audit(tid, { kind: "place_reset", participantId: pid, ...(note ? { note } : {}) });
+  } else if (typeof input.place === "number" && input.place >= 1) {
+    await db.ref(`tournaments/${tid}/placeOverrides/${pid}`).set({ place: Math.floor(input.place), at: Date.now(), ...(note ? { note } : {}) });
+    await audit(tid, { kind: "place_override", participantId: pid, place: Math.floor(input.place), ...(note ? { note } : {}) });
+  }
+  const fresh = await load(tid);
+  const view = fresh ? finalRankingFor(fresh.matches, fresh.tour) : { placements: [], unranked: [] };
+  return JSON.stringify({ success: true, finalPlacements: view.placements.map(p => ({ place: p.place, name: p.name, joint: p.joint, basis: p.basis })), unranked: view.unranked.map(u => ({ name: u.name, reason: u.reason })) });
 }

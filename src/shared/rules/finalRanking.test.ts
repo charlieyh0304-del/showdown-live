@@ -29,8 +29,13 @@ describe('computeFinalPlacements', () => {
   it('champion is the final winner, not the most wins; 3rd/4th from the third-place match', () => {
     const p = computeFinalPlacements({ matches: bracket(), ctx: resultContextFor({}) });
     expect(placeOf(p)).toMatchObject({ b: 1, a: 2, c: 3, d: 4 });
-    expect(p.find(x => x.id === 'e')).toMatchObject({ place: 5, joint: true, basis: 'round' });
-    expect(p.filter(x => x.place === 5)).toHaveLength(4);
+    // 기본은 고유 순위(M1b): 경기로 갈리지 않는 8강 패자는 예선 성적 → 추첨/결정. 예선 경기가 없으면 기록이 같아 미해결 공동.
+    expect(p.find(x => x.id === 'e')).toMatchObject({ place: 5, joint: true, unresolved: true });
+    // 공동 순위는 명시적 선택으로만
+    const joint = computeFinalPlacements({ matches: bracket(), ctx: resultContextFor({ rules: { finalRanking: { fifthToEighth: 'joint' } } }) });
+    expect(joint.find(x => x.id === 'e')).toMatchObject({ place: 5, joint: true, basis: 'round' });
+    expect(joint.filter(x => x.place === 5)).toHaveLength(4);
+    expect(joint.find(x => x.id === 'e')?.unresolved).toBeUndefined();
   });
   it('third-place match pending → 3rd/4th undecided', () => {
     const p = computeFinalPlacements({ matches: bracket(null), ctx: resultContextFor({}) });

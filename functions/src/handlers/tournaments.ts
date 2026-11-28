@@ -91,7 +91,7 @@ export async function createTournament(input: Record<string, unknown>): Promise<
 }
 
 export async function updateTournament(input: Record<string, unknown>): Promise<string> {
-  const { tournamentId, rankingUpTo, thirdPlace, fifthToEighth, classificationGroups, timeLimitMinutes, timeLimitUnit, goldenGoalMode, ibsaSanctioned, stageId, teamComposition, ...fields } = input;
+  const { tournamentId, rankingUpTo, outOfRange, thirdPlace, fifthToEighth, classificationGroups, timeLimitMinutes, timeLimitUnit, goldenGoalMode, ibsaSanctioned, stageId, teamComposition, ...fields } = input;
   const updates: Record<string, unknown> = { ...fields, updatedAt: Date.now() };
   delete updates.tournamentId;
 
@@ -115,10 +115,10 @@ export async function updateTournament(input: Record<string, unknown>): Promise<
 
   // 순위결정전 설정: 레거시 rankingMatchConfig와 규칙 층 rules.finalRanking을 함께 쓴다
   // (rules.finalRanking이 레거시 값보다 우선하므로, 레거시만 쓰면 바뀌지 않는다)
-  if (rankingUpTo !== undefined || thirdPlace !== undefined || fifthToEighth !== undefined || classificationGroups !== undefined) {
+  if (rankingUpTo !== undefined || outOfRange !== undefined || thirdPlace !== undefined || fifthToEighth !== undefined || classificationGroups !== undefined) {
     const curSnap = await db.ref(`tournaments/${tournamentId}`).once("value");
     const curData = curSnap.exists() ? curSnap.val() as Record<string, unknown> : {};
-    Object.assign(updates, rankingConfigUpdate(curData, { rankingUpTo, thirdPlace, fifthToEighth, classificationGroups }, "rules" in fields));
+    Object.assign(updates, rankingConfigUpdate(curData, { rankingUpTo, outOfRange, thirdPlace, fifthToEighth, classificationGroups }, "rules" in fields));
   }
 
   await db.ref(`tournaments/${tournamentId}`).update(updates);

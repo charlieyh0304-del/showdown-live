@@ -34,6 +34,17 @@ export function flowLabels(t: Translate): FlowTextLabels {
     vs: (a, b) => t(`${K}.text.vs`, { a, b }),
     decides: (stage, places) => t(`${K}.text.decides`, { stage, places }),
     legacyGroups: stage => t(`${K}.text.legacyGroups`, { stage }),
+    poolNote: (minGroupSize, vsTopN) => [minGroupSize ? t(`${K}.text.minGroupSize`, { n: minGroupSize }) : '', vsTopN ? t(`${K}.text.vsTopN`, { n: vsTopN }) : ''].filter(Boolean).join(t(`${K}.text.listSep`)),
+    seed: (stage, ranks, index, extra) => t(`${K}.text.seed`, { stage, ranks: ranks.join(t(`${K}.text.rankSep`)), index, extra: extra ? t(`${K}.text.seedPlus`, { extra }) : '' }),
+    seedExtra: (rank, count) => t(`${K}.text.seedExtra`, { rank, count }),
+    draw: pot => t(`${K}.text.draw`, { pot }),
+    pot: (stage, pot, members) => t(`${K}.text.pot`, { stage, pot, members }),
+    drawRules: (stage, g, a) => t(`${K}.text.drawRules`, { stage, rules: [g ? t(`${K}.text.avoidGroup`) : '', a ? t(`${K}.text.avoidAffiliation`) : ''].filter(Boolean).join(t(`${K}.text.listSep`)) || t(`${K}.text.noRules`) }),
+    placeOf: (who, place) => t(`${K}.text.placeOf`, { who, place }),
+    legs: (stage, n) => t(`${K}.text.legs`, { stage, n }),
+    carryOver: (stage, mode) => t(mode === 'matches' ? `${K}.text.carryMatches` : `${K}.text.carryPoints`, { stage }),
+    outOfRange: (upTo, policy) => t(`${K}.text.outOfRange`, { upTo, policy: t(`${K}.text.outOfRangePolicy.${policy}`) }),
+    beyondRange: stage => t(`${K}.text.beyondRange`, { stage }),
   };
 }
 
@@ -51,8 +62,8 @@ export function flowGroupLabel(tournament: TournamentLike | null | undefined, gr
   return null;
 }
 
-export function describeFlowText(stages: FlowStage[], t: Translate, names?: ReadonlyMap<string, string>): string[] {
-  return describeFlow(stages, flowLabels(t), names);
+export function describeFlowText(stages: FlowStage[], t: Translate, names?: ReadonlyMap<string, string>, range?: Parameters<typeof describeFlow>[3]): string[] {
+  return describeFlow(stages, flowLabels(t), names, range);
 }
 
 export function describeRefText(stages: FlowStage[], ref: SourceRef, t: Translate, names?: ReadonlyMap<string, string>): string {
@@ -77,6 +88,15 @@ export function issueText(issue: FlowIssue, stages: FlowStage[], t: Translate): 
   const msg = t(`${K}.issues.${issue.code}`, params);
   const head = [stage?.name || issue.stageId, where].filter(Boolean).join(' · ');
   return `${head}: ${msg}`;
+}
+
+/** 순위 없음 표시: "순위 없음 (본선 16강 탈락)", "순위 없음 (예선)", "불참" */
+export function unrankedLabel(u: { reason: 'out_of_range' | 'dnp'; reached: { stageName?: string; round: number } }, t: Translate): string {
+  if (u.reason === 'dnp') return t('common.competitionRules.dnp');
+  const where = u.reached.round >= 2
+    ? t('common.competitionRules.reachedRound', { stage: u.reached.stageName ?? '', round: u.reached.round === 2 ? t('common.competitionRules.final') : t('common.competitionRules.roundOf', { n: u.reached.round }) }).trim()
+    : t('common.competitionRules.reachedStage', { stage: u.reached.stageName || t('common.competitionRules.groupStage') });
+  return t('common.competitionRules.unrankedPlace', { reached: where });
 }
 
 export function slotStateText(state: SlotState, t: Translate, names?: ReadonlyMap<string, string>): string {

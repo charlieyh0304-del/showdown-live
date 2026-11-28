@@ -10,6 +10,8 @@ export interface RankingParams {
   thirdPlace?: unknown;
   fifthToEighth?: unknown;
   classificationGroups?: unknown;
+  /** 순위 산출 범위 밖 처리 (M1b): 규칙 층에만 있다 (레거시 설정 없음) */
+  outOfRange?: unknown;
 }
 
 /**
@@ -41,6 +43,7 @@ export function rankingConfigUpdate(cur: Record<string, unknown>, p: RankingPara
     cfg.rankingUpTo = p.rankingUpTo;
     rule("rankingUpTo", p.rankingUpTo);
   }
+  if (p.outOfRange === "unranked" || p.outOfRange === "joint_round" || p.outOfRange === "record") rule("outOfRange", p.outOfRange);
   cfg.enabled = !!(cfg.thirdPlace || cfg.fifthToEighth || cfg.classificationGroups || (typeof cfg.rankingUpTo === "number" && cfg.rankingUpTo > 0));
   out.rankingMatchConfig = cfg;
   return out;

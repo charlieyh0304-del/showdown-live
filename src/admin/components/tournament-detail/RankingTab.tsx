@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { finalRankingRows, type FinalRankingRow } from '@shared/utils/ranking';
+import { unrankedLabel } from '@shared/utils/flowText';
 import { exportResultsCSV, downloadCSV } from '@shared/utils/export';
 import type { Match, Tournament } from '@shared/types';
 
@@ -20,7 +21,7 @@ export default function RankingTab({ tournament, matches, isTeamType }: RankingT
   // 모두 대회 규칙(tournament.rules 등)에서 계산하므로 규칙을 바꾸면 바로 다시 계산된다. 정해지지 않은 순위는 '—'.
   const rows: FinalRankingRow[] = finalRankingRows(matches, tournament);
   const placeLabel = (r: FinalRankingRow): string => {
-    if (r.place === null) return '\u2014';
+    if (r.place === null) return r.unranked ? unrankedLabel(r.unranked, t) : '\u2014';
     return r.joint ? t('common.competitionRules.jointPlace', { place: r.place }) : String(r.place);
   };
   const totalPoints = completedMatches.reduce((sum, m) => {

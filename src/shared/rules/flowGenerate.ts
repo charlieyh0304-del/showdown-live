@@ -13,7 +13,9 @@ import { isTeamType, resolveCompetitionRules, resolveMatchScoring, type Tourname
 import type { MatchLike } from './standings';
 import { buildByeSets, BYE_WALKOVER_REASON } from './walkover';
 import {
+  carriedMatchesFor,
   createFlowContext,
+  stageBeyondRange,
   destinationsOf,
   generatedOf,
   knockoutMatchKeys,
@@ -32,6 +34,9 @@ type Data = Record<string, unknown>;
 export interface FlowGenDeps {
   makeKey: () => string;
   now: number;
+  /** 이월(carryOver: matches) 판단용: 단계 목록과 기존 경기 (planReadyFlowGenerations가 채운다) */
+  stages?: FlowStage[];
+  matches?: ReadonlyArray<MatchLike>;
   /** 팀전: 팀 구성원 정보(경기에 복사) */
   teams?: Record<string, { memberIds?: string[]; memberNames?: string[]; coachName?: string }>;
   labels?: { undecided: string; bye: string };
@@ -116,12 +121,30 @@ export function planDestinationMatches(
 
   if (stage.flow.generator === 'round_robin') {
     const people = entrants.filter((e): e is ResolvedEntrant => !!e);
-    for (const { round, a, b } of circleRoundRobin(people)) {
-      const m = matchBase(tid, tour, stage, deps, order);
-      Object.assign(m, { round, groupId: dest.groupId }, sideFields(tour, deps, 1, a.id, a.name), sideFields(tour, deps, 2, b.id, b.name));
-      plan.matches.push({ key: deps.makeKey(), match: m });
+    const legs = Math.max(1, stage.flow.groups?.find(g => g.id === dest.groupId)?.legs ?? stage.flow.legs ?? 1);
+    // 이월(경기까지): 앞 단계에서 이미 만난 두 사람은 다시 경기하지 않는다
+    const met = new Set<string>();
+    if (stage.flow.carryOver === 'matches' && deps.stages && deps.matches) {
+      for (const m of carriedMatchesFor(deps.stages, stage, deps.matches, new Set(people.map(p => p.id)))) {
+        const a = String(m.player1Id || m.team1Id || '');
+        const b = String(m.player2Id || m.team2Id || '');
+        met.add([a, b].sort().join('|'));
+      }
     }
-    plan.summary = `${dest.name}: ${people.length}명, ${plan.matches.length}경기`;
+    const base = circleRoundRobin(people);
+    const perLeg = base.length > 0 ? Math.max(...base.map(x => x.round)) : 0;
+    let skipped = 0;
+    for (let leg = 1; leg <= legs; leg++) {
+      for (const { round, a, b } of base) {
+        if (met.has([a.id, b.id].sort().join('|'))) { skipped++; continue; }
+        // 두 번째 경기는 자리를 바꾼다 (홈·원정처럼 서브 순서가 바뀐다)
+        const [x, y] = leg % 2 === 0 ? [b, a] : [a, b];
+        const m = matchBase(tid, tour, stage, deps, order);
+        Object.assign(m, { round: round + (leg - 1) * perLeg, groupId: dest.groupId, ...(legs > 1 ? { leg } : {}) }, sideFields(tour, deps, 1, x.id, x.name), sideFields(tour, deps, 2, y.id, y.name));
+        plan.matches.push({ key: deps.makeKey(), match: m });
+      }
+    }
+    plan.summary = `${dest.name}: ${people.length}명, ${plan.matches.length}경기${legs > 1 ? ` (${legs}회전)` : ''}${skipped > 0 ? ` (이월 ${skipped / legs}경기)` : ''}`;
     return plan;
   }
 
@@ -201,16 +224,20 @@ export function planReadyFlowGenerations(
   const generated = generatedOf(tour);
   const plans: FlowGenerationPlan[] = [];
   const resolutions: StageResolution[] = [];
+  const upTo = resolveCompetitionRules(tour).finalRanking.rankingUpTo;
+  const genDeps: FlowGenDeps = { ...deps, stages: ctx.stages, matches };
   for (const stage of ctx.stages) {
     if (!stage.flow || (opts.stageId && stage.id !== opts.stageId)) continue;
     if (destinationsOf(stage).length === 0) continue;
+    // 순위 산출 범위 밖 순위 결정 단계는 경기를 만들지 않는다 (범위 밖 처리 정책으로 순위)
+    if (stageBeyondRange(stage.flow, upTo)) continue;
     const res = resolveFlowStage(ctx, stage.id);
     resolutions.push(res);
     for (const dest of res.destinations) {
       if (!dest.ready) continue;
       if (generated[stage.id]?.[dest.key]) continue;
       if (destinationHasMatches(stage, dest.key, matches)) continue;
-      const plan = planDestinationMatches(tid, tour, stage, dest, deps);
+      const plan = planDestinationMatches(tid, tour, stage, dest, genDeps);
       if (plan.matches.length > 0) plans.push(plan);
     }
   }

@@ -16,7 +16,9 @@ import {
   type SourceRef,
   type StageFlow,
 } from "../shared/rules/progression";
-import { buildFlowTemplate, FLOW_TEMPLATE_IDS, type FlowTemplateId } from "../shared/rules/flowTemplates";
+import { buildFlowTemplate, FLOW_TEMPLATE_IDS, quickBuild, RANGE_FORMATS, type FlowTemplateId, type QuickBuildInput, type RangeFormat } from "../shared/rules/flowTemplates";
+import { CROSS_VARIANTS, type CrossVariant } from "../shared/rules/progression";
+import { parseCriteria } from "../shared/rules/recordOrder";
 
 type Data = Record<string, unknown>;
 const str = (v: unknown): string => (typeof v === "string" ? v : "");
@@ -44,7 +46,7 @@ export function normalizeRefInput(v: unknown, stages: FlowStage[]): SourceRef | 
   const stage = stages.find(s => s.id === stageId);
   const raw: Data = { ...v, stageId };
   if (v.kind === "rank") raw.groupId = groupIdOf(v.groupId ?? v.group, stage);
-  if (v.kind === "bestOfRank" && Array.isArray(v.groupIds ?? v.groups)) raw.groupIds = toList<unknown>(v.groupIds ?? v.groups).map(g => groupIdOf(g, stage));
+  if ((v.kind === "bestOfRank" || v.kind === "seed") && Array.isArray(v.groupIds ?? v.groups)) raw.groupIds = toList<unknown>(v.groupIds ?? v.groups).map(g => groupIdOf(g, stage));
   if (v.kind === "entrant") raw.id = str(v.id ?? v.participantId);
   return parseRef(raw);
 }
@@ -81,20 +83,32 @@ export function normalizeFlowInput(raw: unknown, existing: FlowStage[], idPrefix
     if (generator === "round_robin" && s.groups !== undefined) {
       flowRaw.groups = toList<unknown>(s.groups).filter(isObject).map((g, gi) => ({
         id: str(g.id) || `${id}g${gi + 1}`, name: str(g.name) || `${gi + 1}조`, entrants: refs(g.entrants, `${str(g.name) || gi + 1}조`),
+        ...(typeof g.legs === "number" ? { legs: g.legs } : {}), ...(isObject(g.places) ? { places: g.places } : {}),
       }));
+    }
+    if (generator === "round_robin") {
+      if (typeof s.legs === "number") flowRaw.legs = s.legs;
+      if (s.carryOver === "points" || s.carryOver === "matches") flowRaw.carryOver = s.carryOver;
     }
     if (generator === "knockout") {
       flowRaw.slots = refs(s.slots, "자리");
       if (typeof s.rounds === "number") flowRaw.rounds = s.rounds;
       if (s.thirdPlace === true) flowRaw.thirdPlace = true;
+      // 조건부 추첨 포트: 자리 {kind:"draw", pot} + pots [{id, name, members:[참조]}] + draw {avoidSameGroup, avoidSameAffiliation, seed}
+      if (Array.isArray(s.pots)) flowRaw.pots = toList<unknown>(s.pots).filter(isObject).map((p, pi) => ({ id: str(p.id) || `p${pi + 1}`, name: str(p.name) || str(p.id) || `포트 ${pi + 1}`, members: refs(p.members, `포트 ${pi + 1}`) }));
+      if (isObject(s.draw)) flowRaw.draw = s.draw;
     }
+    if (Array.isArray(s.rankPlaces)) flowRaw.rankPlaces = toList<unknown>(s.rankPlaces).filter(isObject).map(r => ({ ...r, ...(r.groupId || r.group ? { groupId: groupIdOf(r.groupId ?? r.group, known.find(k => k.id === id)) } : {}) }));
+    if (Array.isArray(s.matchPlaces)) flowRaw.matchPlaces = s.matchPlaces;
+    if (Array.isArray(s.placesCriteria)) flowRaw.placesCriteria = s.placesCriteria;
     if (isObject(s.places)) flowRaw.places = s.places;
     if (s.placesPolicy === "joint" || s.placesPolicy === "record") flowRaw.placesPolicy = s.placesPolicy;
     flowRaw.preset = "custom";
     const flow = parseFlow(flowRaw);
     const prev = existing.find(e => e.id === id);
     const stage = known.find(k => k.id === id)!;
-    out.push({ ...stage, type: prev?.type ?? "", order: 0, flow });
+    const bye = typeof s.byeCountsAsWalkover === "boolean" ? s.byeCountsAsWalkover : prev?.byeCountsAsWalkover;
+    out.push({ ...stage, type: prev?.type ?? "", order: 0, flow, ...(typeof bye === "boolean" ? { byeCountsAsWalkover: bye } : {}) });
   });
   return { stages: out.map((s, i) => ({ ...s, order: i })), errors };
 }
@@ -111,7 +125,30 @@ export function templateStages(tour: Data, templateId: string, opts: { idPrefix:
     groupSize, idPrefix: opts.idPrefix, perGroup: opts.perGroup, playoffRank: opts.playoffRank, directBest: opts.directBest,
   });
   // 예선 단계는 기존 조 편성 그대로 (조 인원 정보 유지)
-  return { stages: stages.map(s => (s.id === qual.id ? { ...s, groups: qual.groups, type: qual.type || "qualifying" } : s)) };
+  return { stages: stages.map(s => (s.id === qual.id ? { ...s, groups: qual.groups, type: qual.type || "qualifying", ...(typeof qual.byeCountsAsWalkover === "boolean" ? { byeCountsAsWalkover: qual.byeCountsAsWalkover } : {}) } : s)) };
+}
+
+/** 빠른 구성(define_stage_flow template:"quick") 입력 → 흐름 단계 */
+export function quickStages(tour: Data, input: Data, idPrefix: string): { stages: FlowStage[] } | { error: string } {
+  const all = flowStagesOf(tour);
+  const qual = all.find(s => s.type === "qualifying") ?? all[0];
+  if (!qual || qual.groups.length === 0) return { error: "조 편성이 있는 예선 단계가 먼저 필요합니다(draw_groups)." };
+  const advance = typeof input.advancePerGroup === "number" ? Math.floor(input.advancePerGroup) : 2;
+  if (advance < 1) return { error: "advancePerGroup은 1 이상" };
+  const wcRaw = isObject(input.wildcards) ? input.wildcards : null;
+  const wildcards = wcRaw && typeof wcRaw.rank === "number" && typeof wcRaw.count === "number" && wcRaw.count > 0
+    ? { rank: wcRaw.rank, count: wcRaw.count, ...(typeof wcRaw.minGroupSize === "number" ? { minGroupSize: wcRaw.minGroupSize } : {}), ...(parseCriteria(wcRaw.criteria) ? { criteria: parseCriteria(wcRaw.criteria) } : {}), ...(typeof wcRaw.vsTopN === "number" ? { vsTopN: wcRaw.vsTopN } : {}) }
+    : undefined;
+  const mainFormat = input.mainFormat === "all_places" || input.mainFormat === "league" ? input.mainFormat : "knockout";
+  const seeding = str(input.mainSeeding);
+  const mainSeeding = seeding === "record_seed" || CROSS_VARIANTS.includes(seeding as CrossVariant) ? (seeding as QuickBuildInput["mainSeeding"]) : undefined;
+  const rest = toList<unknown>(input.rest).filter(isObject).map(r => ({ size: Math.max(0, Math.floor(Number(r.size) || 0)), format: (RANGE_FORMATS.includes(r.format as RangeFormat) ? r.format : "league") as RangeFormat }));
+  const stages = quickBuild({
+    qualifying: { id: qual.id, name: qual.name, groups: qual.groups.map(g => ({ id: g.id, name: g.name })) },
+    groupSizes: qual.groups.map(g => Math.max(g.memberIds.length, 1)), idPrefix, advancePerGroup: advance, wildcards, mainFormat, mainSeeding,
+    thirdPlace: input.thirdPlace !== false, rest, rankingUpTo: typeof input.rankingUpTo === "number" ? input.rankingUpTo : 0,
+  });
+  return { stages: stages.map(s => (s.id === qual.id ? { ...s, groups: qual.groups, type: qual.type || "qualifying", ...(typeof qual.byeCountsAsWalkover === "boolean" ? { byeCountsAsWalkover: qual.byeCountsAsWalkover } : {}) } : s)) };
 }
 
 export { mergeFlowStages as mergeStages, type MergeResult } from "../shared/rules/flowTemplates";

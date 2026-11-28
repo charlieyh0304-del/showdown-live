@@ -24,6 +24,7 @@ import { selectQualifiers, type Qualifier } from "../shared/rules/qualification"
 import { crossGroupSeedOrder, placeSeeds, nextPowerOfTwo, findDuplicateSlot } from "../shared/rules/seeding";
 import { buildByeSets, BYE_WALKOVER_REASON } from "../shared/rules/walkover";
 import { seededShuffle } from "../shared/rules/rng";
+import { customPairingOrder } from "../shared/rules/progression";
 
 type Data = Record<string, unknown>;
 
@@ -144,8 +145,11 @@ export function planFinals(
 
   const finalsRules = resolveCompetitionRules(tour, finalsStageId);
   const seedOrder = crossGroupSeedOrder(qualifiers, { avoidSameGroup: finalsRules.qualification.avoidSameGroupFirstRound });
-  const size = nextPowerOfTwo(seedOrder.length);
-  const slots = placeSeeds(seedOrder, size);
+  // 마법사의 직접 대진(A1 대 F2 …)이 있으면 그 자리 그대로 (M1b, 관리자 화면 computeFinalsSeeding과 같은 규칙)
+  const qualGroupIds = toList<Data>(qualStage?.groups).map(g => str(g?.id)).filter(Boolean);
+  const custom = customPairingOrder(tour, qualStageId, seedOrder, qualGroupIds);
+  const size = nextPowerOfTwo(Math.max(seedOrder.length, custom?.length ?? 0));
+  const slots = custom ? [...custom, ...Array(size - custom.length).fill(null)] : placeSeeds(seedOrder, size);
   if (findDuplicateSlot(slots)) return { code: "invalid_bracket", error: "같은 선수가 두 번 배치되었습니다." };
   const seedNo = new Map(seedOrder.map((q, i) => [q.id, i + 1]));
 

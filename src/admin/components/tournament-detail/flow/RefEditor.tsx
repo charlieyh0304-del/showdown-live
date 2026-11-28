@@ -1,5 +1,6 @@
 import { useTranslation } from 'react-i18next';
-import { knockoutMatchKeys, type FlowStage, type SourceRef, type SourceRefKind } from '@shared/rules/progression';
+import { knockoutMatchKeys, type FlowPot, type FlowStage, type SourceRef, type SourceRefKind } from '@shared/rules/progression';
+import { FAIR_RECORD_CRITERIA, type RecordCriterion } from '@shared/rules/recordOrder';
 import { defaultRef } from './flowEditorModel';
 
 /**
@@ -18,16 +19,31 @@ export interface RefEditorProps {
   participants: Array<{ id: string; name: string }>;
   allowBye: boolean;
   disabled?: boolean;
+  /** 조건부 추첨 포트 (토너먼트 자리에서 'draw' 종류를 고를 수 있다) */
+  pots?: FlowPot[];
 }
 
-const KINDS: SourceRefKind[] = ['rank', 'bestOfRank', 'match', 'entrant', 'bye'];
+const KINDS: SourceRefKind[] = ['rank', 'bestOfRank', 'seed', 'match', 'entrant', 'draw', 'bye'];
+const STANDARD_CRITERIA: RecordCriterion[] = ['points', 'set_difference', 'point_difference', 'points_scored'];
+type CriteriaChoice = 'default' | 'fair' | 'standard';
+const criteriaChoice = (c?: RecordCriterion[]): CriteriaChoice => (!c ? 'default' : c[0] === 'win_rate' ? 'fair' : 'standard');
+const criteriaOf = (c: CriteriaChoice): RecordCriterion[] | undefined => (c === 'fair' ? [...FAIR_RECORD_CRITERIA] : c === 'standard' ? STANDARD_CRITERIA : undefined);
+const parseRanks = (text: string) => [...new Set(text.split(/[^0-9]+/).map(Number).filter(n => n >= 1))].sort((a, b) => a - b);
 
-export default function RefEditor({ earlier, value, onChange, idBase, label, participants, allowBye, disabled }: RefEditorProps) {
+/** 선택 옵션 하나를 넣거나 뺀다 (값이 없으면 키를 지운다) */
+function withOption<T extends object, K extends string>(ref: T, key: K, v: unknown): T {
+  const next = { ...ref } as Record<string, unknown>;
+  if (v === undefined) delete next[key];
+  else next[key] = v;
+  return next as T;
+}
+
+export default function RefEditor({ earlier, value, onChange, idBase, label, participants, allowBye, disabled, pots = [] }: RefEditorProps) {
   const { t } = useTranslation();
   const k = 'admin.stageFlow.ref';
   const groupStages = earlier.filter(s => s.groups.length > 0);
   const koStages = earlier.filter(s => s.flow?.generator === 'knockout');
-  const kinds = KINDS.filter(kind => (kind === 'bye' ? allowBye : kind === 'match' ? koStages.length > 0 : kind === 'rank' || kind === 'bestOfRank' ? groupStages.length > 0 : participants.length > 0));
+  const kinds = KINDS.filter(kind => (kind === 'bye' ? allowBye : kind === 'draw' ? allowBye && pots.length > 0 : kind === 'match' ? koStages.length > 0 : kind === 'rank' || kind === 'bestOfRank' || kind === 'seed' ? groupStages.length > 0 : participants.length > 0));
   const field = (name: string) => `${idBase}-${name}`;
   const sel = 'input w-full';
 
@@ -36,13 +52,16 @@ export default function RefEditor({ earlier, value, onChange, idBase, label, par
       <div className="min-w-40">
         <label htmlFor={field('kind')} className="block text-sm font-semibold">{t(`${k}.kindLabel`, { slot: label })}</label>
         <select id={field('kind')} className={sel} value={value.kind} disabled={disabled}
-          onChange={e => onChange(defaultRef(e.target.value as SourceRefKind, earlier, participants))}>
+          onChange={e => {
+            const kind = e.target.value as SourceRefKind;
+            onChange(kind === 'draw' && pots[0] ? { kind: 'draw', pot: pots[0].id } : defaultRef(kind, earlier, participants));
+          }}>
           {!kinds.includes(value.kind) && <option value={value.kind}>{t(`${k}.kinds.${value.kind}`)}</option>}
           {kinds.map(kind => <option key={kind} value={kind}>{t(`${k}.kinds.${kind}`)}</option>)}
         </select>
       </div>
 
-      {(value.kind === 'rank' || value.kind === 'bestOfRank') && (
+      {(value.kind === 'rank' || value.kind === 'bestOfRank' || value.kind === 'seed') && (
         <div className="min-w-36">
           <label htmlFor={field('stage')} className="block text-sm font-semibold">{t(`${k}.stage`, { slot: label })}</label>
           <select id={field('stage')} className={sel} value={value.stageId} disabled={disabled}
@@ -81,11 +100,63 @@ export default function RefEditor({ earlier, value, onChange, idBase, label, par
         </div>
       )}
 
-      {value.kind === 'bestOfRank' && (
+      {(value.kind === 'bestOfRank' || value.kind === 'seed') && (
         <div className="w-24">
           <label htmlFor={field('index')} className="block text-sm font-semibold">{t(`${k}.index`, { slot: label })}</label>
           <input id={field('index')} type="number" min={1} className={sel} value={value.index} disabled={disabled}
             onChange={e => { const n = Math.max(1, Math.floor(Number(e.target.value) || 1)); onChange({ ...value, index: n }); }} />
+        </div>
+      )}
+
+      {value.kind === 'seed' && (
+        <>
+          <div className="w-28">
+            <label htmlFor={field('ranks')} className="block text-sm font-semibold">{t(`${k}.seedRanks`, { slot: label })}</label>
+            <input id={field('ranks')} key={value.ranks.join(',')} className={sel} defaultValue={value.ranks.join(',')} disabled={disabled} aria-describedby={field('ranks-help')}
+              onBlur={e => { const ranks = parseRanks(e.target.value); if (ranks.length > 0) onChange({ ...value, ranks }); }} />
+            <p id={field('ranks-help')} className="text-xs text-gray-400">{t(`${k}.seedRanksHelp`)}</p>
+          </div>
+          <div className="flex items-center gap-1">
+            <input id={field('tier')} type="checkbox" checked={value.tierFirst !== false} disabled={disabled}
+              onChange={e => onChange(withOption(value, 'tierFirst', e.target.checked ? undefined : false))} />
+            <label htmlFor={field('tier')} className="text-sm">{t(`${k}.tierFirst`, { slot: label })}</label>
+          </div>
+        </>
+      )}
+
+      {(value.kind === 'bestOfRank' || value.kind === 'seed') && (
+        <>
+          <div className="min-w-44">
+            <label htmlFor={field('criteria')} className="block text-sm font-semibold">{t(`${k}.criteria`, { slot: label })}</label>
+            <select id={field('criteria')} className={sel} value={criteriaChoice(value.criteria)} disabled={disabled}
+              onChange={e => onChange(withOption(value, 'criteria', criteriaOf(e.target.value as CriteriaChoice)))}>
+              {(['default', 'fair', 'standard'] as const).map(c => <option key={c} value={c}>{t(`${k}.criteriaOptions.${c}`)}</option>)}
+            </select>
+          </div>
+          <div className="w-28">
+            <label htmlFor={field('vs')} className="block text-sm font-semibold">{t(`${k}.vsTopN`, { slot: label })}</label>
+            <input id={field('vs')} type="number" min={0} className={sel} value={value.vsTopN ?? 0} disabled={disabled} aria-describedby={field('vs-help')}
+              onChange={e => { const n = Math.max(0, Math.floor(Number(e.target.value) || 0)); onChange(withOption(value, 'vsTopN', n > 0 ? n : undefined)); }} />
+            <p id={field('vs-help')} className="text-xs text-gray-400">{t(`${k}.vsTopNHelp`)}</p>
+          </div>
+        </>
+      )}
+
+      {value.kind === 'bestOfRank' && (
+        <div className="w-28">
+          <label htmlFor={field('minsize')} className="block text-sm font-semibold">{t(`${k}.minGroupSize`, { slot: label })}</label>
+          <input id={field('minsize')} type="number" min={0} className={sel} value={value.minGroupSize ?? 0} disabled={disabled}
+            onChange={e => { const n = Math.max(0, Math.floor(Number(e.target.value) || 0)); onChange(withOption(value, 'minGroupSize', n > 0 ? n : undefined)); }} />
+        </div>
+      )}
+
+      {value.kind === 'draw' && (
+        <div className="min-w-36">
+          <label htmlFor={field('pot')} className="block text-sm font-semibold">{t(`${k}.pot`, { slot: label })}</label>
+          <select id={field('pot')} className={sel} value={value.pot} disabled={disabled} onChange={e => onChange({ kind: 'draw', pot: e.target.value })}>
+            {!pots.some(p => p.id === value.pot) && <option value={value.pot}>{value.pot}</option>}
+            {pots.map(p => <option key={p.id} value={p.id}>{p.name || p.id}</option>)}
+          </select>
         </div>
       )}
 

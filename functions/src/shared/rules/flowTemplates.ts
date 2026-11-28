@@ -15,19 +15,28 @@ import {
   distributeCross,
   parseFlow,
   expandRanks,
+  pairMatchPlaces,
   presetCross,
+  presetCrossVariant,
+  presetRecordSeed,
   rangeOf,
   slotsFromSeedOrder,
+  type BestOfRankRef,
+  type CrossVariant,
   type FlowStage,
+  type MatchRef,
+  type SeedRef,
   type SourceRef,
   type StageFlow,
 } from './progression';
+import type { RecordCriterion } from './recordOrder';
+import { nextPowerOfTwo } from './seeding';
 
 type Data = Record<string, unknown>;
 const str = (v: unknown): string => (typeof v === 'string' ? v : '');
 
-export type FlowTemplateId = 'european' | 'placementTiers' | 'runnerUpPlayoff';
-export const FLOW_TEMPLATE_IDS: readonly FlowTemplateId[] = ['european', 'placementTiers', 'runnerUpPlayoff'];
+export type FlowTemplateId = 'european' | 'placementTiers' | 'runnerUpPlayoff' | 'allPlaces';
+export const FLOW_TEMPLATE_IDS: readonly FlowTemplateId[] = ['european', 'placementTiers', 'runnerUpPlayoff', 'allPlaces'];
 
 export interface FlowTemplateInput {
   /** 첫 예선 단계 (기존 조 편성을 쓴다) */
@@ -167,7 +176,185 @@ export function buildFlowTemplate(id: FlowTemplateId, input: FlowTemplateInput):
     case 'european': return europeanTemplate(input);
     case 'placementTiers': return placementTiersTemplate(input);
     case 'runnerUpPlayoff': return runnerUpPlayoffTemplate(input);
+    case 'allPlaces': return quickBuild({
+      qualifying: input.qualifying, groupSizes: input.qualifying.groups.map(() => input.groupSize), idPrefix: input.idPrefix,
+      advancePerGroup: input.perGroup ?? 2, mainFormat: 'all_places', rest: [{ size: 0, format: 'all_places' }], names: input.names,
+    });
   }
+}
+
+// ===== 모든 순위 결정 토너먼트·5~8위·같은 순위 순위전·빠른 구성 (M1b) =====
+
+export type RangeFormat = 'league' | 'knockout' | 'all_places' | 'pairs';
+export const RANGE_FORMATS: readonly RangeFormat[] = ['league', 'knockout', 'all_places', 'pairs'];
+
+export interface AllPlacesNames {
+  /** "{from}~{to}위 결정전" */
+  range?: string;
+}
+
+const rangeName = (names: AllPlacesNames | undefined, from: number, to: number) =>
+  (names?.range ?? '{from}~{to}위 결정전').split('{from}').join(String(from)).split('{to}').join(String(to));
+
+/**
+ * 모든 순위 결정(play-all-places): 토너먼트 단계의 각 라운드 패자를 아래 순위 토너먼트로 계속 내려보낸다.
+ * 16강 패자 → 9~16위 토너먼트 → (그 1라운드 패자) 13~16위 ... 4강 패자는 3/4위전. 패자 자리는 인접 경기끼리(1·2경기 패자).
+ * upTo(순위 산출 범위)를 넘는 순위만 다루는 토너먼트는 만들지 않는다. 결과: 원래 단계(places를 남는 4명으로 조정) + 아래 단계들.
+ */
+export function allPlacesStages(ko: FlowStage, opts: { idPrefix: string; upTo?: number; names?: AllPlacesNames; startOrder?: number }): FlowStage[] {
+  const out: FlowStage[] = [];
+  let n = 0;
+  const walk = (stage: FlowStage) => {
+    const f = stage.flow!;
+    const size = nextPowerOfTwo(Math.max(2, (f.slots ?? []).length));
+    const from = f.places?.from ?? 1;
+    const total = Math.log2(size);
+    const children: FlowStage[] = [];
+    for (let r = 1; r <= total - 2; r++) {
+      const P = size / Math.pow(2, r - 1);
+      const lf = from + P / 2;
+      const lt = from + P - 1;
+      if (opts.upTo && opts.upTo > 0 && lf > opts.upTo) continue;
+      const slots: SourceRef[] = rangeOf(1, P / 2).map(k => ({ kind: 'match', stageId: stage.id, matchKey: `R${r}-M${k}`, outcome: 'loser' } as MatchRef));
+      const id = `${opts.idPrefix}${++n}`;
+      children.push({ id, name: rangeName(opts.names, lf, lt), order: 0, type: '', groups: [], flow: { generator: 'knockout', role: 'classification', preset: 'all_places', slots, ...(P / 2 >= 4 ? { thirdPlace: true } : {}), places: { from: lf, to: lt } } });
+    }
+    // 이 단계에 남는 사람: 결승·3/4위전 (4명, 대진이 2명이면 2명)
+    const stay = size >= 4 ? 4 : 2;
+    out.push({ ...stage, flow: { ...f, ...(size >= 4 ? { thirdPlace: true } : {}), places: { from, to: from + stay - 1 } } });
+    for (const c of children) walk(c);
+  };
+  walk(ko);
+  const start = opts.startOrder ?? ko.order;
+  return out.map((s, i) => ({ ...s, order: start + i }));
+}
+
+/**
+ * 8강 패자 5~8위 (같은 흐름 단계의 토너먼트 경기 패자를 참조).
+ * - league: 4명 풀리그 / mini_ko: 5~8 준결 → 5·6위전, 7·8위전 / pairs: 단판 2경기(승자끼리 5·6위, 패자끼리 7·8위: 기록순 또는 공동)
+ */
+export function fifthToEighthStage(ko: FlowStage, format: 'league' | 'mini_ko' | 'pairs', opts: { id: string; name: string; from?: number }): FlowStage {
+  const size = nextPowerOfTwo(Math.max(2, (ko.flow?.slots ?? []).length));
+  const qfRound = Math.max(1, Math.log2(size) - 2);
+  const from = opts.from ?? 5;
+  const losers: SourceRef[] = rangeOf(1, 4).map(k => ({ kind: 'match', stageId: ko.id, matchKey: `R${qfRound}-M${k}`, outcome: 'loser' } as MatchRef));
+  const places = { from, to: from + 3 };
+  const base = { id: opts.id, name: opts.name, order: ko.order + 1, type: '' };
+  if (format === 'league') return { ...base, groups: [{ id: `${opts.id}g`, name: opts.name, memberIds: [] }], flow: { generator: 'round_robin', role: 'classification', groups: [{ id: `${opts.id}g`, name: opts.name, entrants: losers }], places } };
+  if (format === 'pairs') return { ...base, groups: [], flow: { generator: 'knockout', role: 'classification', slots: losers, rounds: 1, places } };
+  return { ...base, groups: [], flow: { generator: 'knockout', role: 'classification', slots: losers, thirdPlace: true, places } };
+}
+
+/** 같은 순위끼리 단판 순위전 (하위 조 교차): 두 조의 1위끼리 from·from+1위, 2위끼리 그 다음 ... (M1-N1 → 17·18위) */
+export function sameRankPairsStage(opts: { id: string; name: string; order: number; stageId: string; groupA: string; groupB: string; ranks: number; from: number }): FlowStage {
+  const slots: SourceRef[] = [];
+  for (let r = 1; r <= opts.ranks; r++) slots.push({ kind: 'rank', stageId: opts.stageId, groupId: opts.groupA, rank: r }, { kind: 'rank', stageId: opts.stageId, groupId: opts.groupB, rank: r });
+  const size = nextPowerOfTwo(Math.max(2, slots.length));
+  while (slots.length < size) slots.push({ kind: 'bye' });
+  return { id: opts.id, name: opts.name, order: opts.order, type: '', groups: [], flow: { generator: 'knockout', role: 'classification', preset: 'same_rank_pairs', slots, rounds: 1, matchPlaces: pairMatchPlaces(opts.from, opts.ranks), places: { from: opts.from, to: opts.from + 2 * opts.ranks - 1 } } };
+}
+
+export interface QuickBuildInput {
+  /** 첫 예선 단계 (기존 조 편성) */
+  qualifying: { id: string; name: string; groups: Array<{ id: string; name: string }> };
+  /** 조마다 인원 (조 순서대로) */
+  groupSizes: readonly number[];
+  idPrefix: string;
+  /** 조 k위까지 본선 */
+  advancePerGroup: number;
+  /** 와일드카드: 그 순위 중 성적 상위 count명 (minGroupSize 이상 조만, 비교 기준) */
+  wildcards?: { rank: number; count: number; minGroupSize?: number; criteria?: RecordCriterion[]; vsTopN?: number };
+  /** 본선 방식 */
+  mainFormat: 'knockout' | 'all_places' | 'league';
+  /** 토너먼트 1라운드 배치: 교차 변형 또는 기록 재순위 시드 (기본 standard) */
+  mainSeeding?: CrossVariant | 'record_seed';
+  thirdPlace?: boolean;
+  /** 본선에 가지 않는 사람을 조 순위 → 기록순으로 나눈 순위 범위 (size 0 = 남은 전원). 불균등 가능 */
+  rest?: Array<{ size: number; format: RangeFormat }>;
+  /** 순위 산출 범위 (0 = 전원). 범위 밖 순위 범위는 만들지 않는다 */
+  rankingUpTo?: number;
+  names?: FlowTemplateInput['names'] & AllPlacesNames;
+}
+
+/**
+ * 빠른 구성: "32명, 8조, 조 2위까지 본선, 나머지는 8명씩 순위 결정"처럼 방식만 정하면 단계·매핑·순위 범위를 모두 만든다.
+ * 결과는 시작점이며 모든 자리·범위·방식을 고칠 수 있다.
+ */
+export function quickBuild(input: QuickBuildInput): FlowStage[] {
+  const q = input.qualifying;
+  const gids = q.groups.map(g => g.id);
+  const sizes = q.groups.map((_, i) => Math.max(0, input.groupSizes[i] ?? input.groupSizes[0] ?? 0));
+  const maxSize = Math.max(0, ...sizes);
+  const k = Math.max(1, Math.min(maxSize || 1, input.advancePerGroup));
+  const p = input.idPrefix;
+  const upTo = input.rankingUpTo ?? 0;
+  const wc = input.wildcards && input.wildcards.count > 0 ? input.wildcards : null;
+  const countOfRank = (r: number, minSize = 0) => sizes.filter(s => s >= r && s >= minSize).length;
+  const mainName = input.names?.knockout ?? KO_NAMES.knockout;
+  const stages: FlowStage[] = [{ id: q.id, name: q.name, order: 0, type: 'qualifying', groups: q.groups.map(g => ({ id: g.id, name: g.name, memberIds: [] })), flow: { generator: 'round_robin' } }];
+  // 본선
+  const wcRefs: BestOfRankRef[] = wc ? rangeOf(1, wc.count).map(index => ({
+    kind: 'bestOfRank' as const, stageId: q.id, rank: wc.rank, index,
+    ...(wc.minGroupSize ? { minGroupSize: wc.minGroupSize } : {}), ...(wc.criteria ? { criteria: wc.criteria } : {}), ...(wc.vsTopN ? { vsTopN: wc.vsTopN } : {}),
+  })) : [];
+  const mainCount = rangeOf(1, k).reduce((n, r) => n + countOfRank(r), 0) + wcRefs.length;
+  const mainId = `${p}main`;
+  const third = input.thirdPlace !== false;
+  let main: FlowStage;
+  if (input.mainFormat === 'league') {
+    const entrants: SourceRef[] = [...expandRanks(q.id, gids, rangeOf(1, k)).filter(r => sizes[gids.indexOf(r.groupId)] >= r.rank), ...wcRefs];
+    main = { id: mainId, name: mainName, order: 1, type: '', groups: [{ id: `${mainId}g`, name: mainName, memberIds: [] }], flow: { generator: 'round_robin', role: 'main', preset: 'quick', groups: [{ id: `${mainId}g`, name: mainName, entrants }], places: { from: 1, to: mainCount } } };
+  } else {
+    const slots = input.mainSeeding === 'record_seed'
+      ? presetRecordSeed({ stageId: q.id, groupIds: gids, ranks: rangeOf(1, k), groupSizes: sizes, tierFirst: false, ...(wc ? { extra: { rank: wc.rank, count: wc.count, ...(wc.minGroupSize ? { minGroupSize: wc.minGroupSize } : {}) } } : {}), ...(wc?.criteria ? { criteria: wc.criteria } : {}) })
+      : presetCrossVariant(input.mainSeeding ?? 'standard', { stageId: q.id, groupIds: gids, perGroup: k, wildcards: wcRefs.length });
+    // 와일드카드 조건(후보 조 제한·기준)을 자리 참조에 반영
+    const fixed = slots.map(r => (r.kind === 'bestOfRank' && wc ? { ...wcRefs[0], index: r.index } : r));
+    main = { id: mainId, name: mainName, order: 1, type: '', groups: [], flow: { generator: 'knockout', role: 'main', preset: 'quick', slots: fixed, ...(third ? { thirdPlace: true } : {}), places: { from: 1, to: mainCount } } };
+  }
+  if (input.mainFormat === 'all_places') stages.push(...allPlacesStages(main, { idPrefix: `${p}m`, upTo, names: input.names, startOrder: 1 }));
+  else stages.push(main);
+  // 나머지: 조 순위 → 기록순 전체 순서
+  const restRefs: SourceRef[] = [];
+  for (let r = k + 1; r <= maxSize; r++) {
+    if (wc && r === wc.rank) {
+      const eligible = countOfRank(r, wc.minGroupSize ?? 0);
+      for (let i = wc.count + 1; i <= eligible; i++) restRefs.push({ ...wcRefs[0], index: i });
+      // 후보가 아닌 작은 조의 그 순위
+      if (wc.minGroupSize) gids.forEach((g, gi) => { if (sizes[gi] >= r && sizes[gi] < wc.minGroupSize!) restRefs.push({ kind: 'rank', stageId: q.id, groupId: g, rank: r }); });
+      continue;
+    }
+    const base: Omit<SeedRef, 'index'> = { kind: 'seed', stageId: q.id, ranks: [r] };
+    for (let i = 1; i <= countOfRank(r); i++) restRefs.push({ ...base, index: i } as SeedRef);
+  }
+  let from = mainCount + 1;
+  let cursor = 0;
+  (input.rest ?? []).forEach((range, ri) => {
+    if (cursor >= restRefs.length) return;
+    const n = range.size > 0 ? Math.min(range.size, restRefs.length - cursor) : restRefs.length - cursor;
+    const refs = restRefs.slice(cursor, cursor + n);
+    cursor += n;
+    const to = from + n - 1;
+    const id = `${p}r${ri + 1}`;
+    const name = rangeName(input.names, from, to);
+    const rangeFrom = from;
+    from = to + 1;
+    if (upTo > 0 && rangeFrom > upTo) return; // 범위 밖: 만들지 않는다 (범위 밖 처리 정책으로 순위)
+    const order = stages.length;
+    if (n === 1 || range.format === 'league') {
+      stages.push({ id, name, order, type: '', groups: [{ id: `${id}g`, name, memberIds: [] }], flow: { generator: 'round_robin', role: 'classification', preset: 'quick', groups: [{ id: `${id}g`, name, entrants: refs }], places: { from: rangeFrom, to } } });
+    } else if (range.format === 'pairs') {
+      const slots = [...refs];
+      const size = nextPowerOfTwo(Math.max(2, slots.length));
+      while (slots.length < size) slots.push({ kind: 'bye' });
+      stages.push({ id, name, order, type: '', groups: [], flow: { generator: 'knockout', role: 'classification', preset: 'quick', slots, rounds: 1, matchPlaces: pairMatchPlaces(rangeFrom, Math.floor(n / 2)), places: { from: rangeFrom, to } } });
+    } else {
+      const ko: FlowStage = { id, name, order, type: '', groups: [], flow: { generator: 'knockout', role: 'classification', preset: 'quick', slots: slotsFromSeedOrder(refs), ...(n >= 4 ? { thirdPlace: true } : {}), places: { from: rangeFrom, to } } };
+      if (range.format === 'all_places') stages.push(...allPlacesStages(ko, { idPrefix: `${id}x`, upTo, names: input.names, startOrder: order }));
+      else stages.push(ko);
+    }
+  });
+  return stages.map((s, i) => ({ ...s, order: i }));
 }
 
 /** 흐름 단계를 DB에 저장할 스테이지 필드로 (기존 스테이지의 다른 필드는 호출부가 합친다) */
@@ -210,7 +397,7 @@ export function mergeFlowStages(existingRaw: unknown, flowStages: FlowStage[], s
   for (const s of flowStages) {
     const prev = existing.find(e => str(e.id) === s.id);
     // 경기를 만든 뒤에도 이름·순위 범위·순위 방식은 바꿀 수 있다. 참가자 매핑·대진 구조는 바꿀 수 없다.
-    const structure = (f: StageFlow | null) => (f ? JSON.stringify([f.generator, f.groups ?? null, f.slots ?? null, f.rounds ?? null, !!f.thirdPlace]) : '');
+    const structure = (f: StageFlow | null) => (f ? JSON.stringify([f.generator, f.groups ?? null, f.slots ?? null, f.rounds ?? null, !!f.thirdPlace, f.legs ?? 1, f.carryOver ?? 'none', f.pots ?? null, f.draw ?? null]) : '');
     const flowChanged = structure(parseFlow(prev?.flow)) !== structure(parseFlow(s.flow));
     if (prev && flowChanged && stagesWithMatches.has(s.id) && parseFlow(prev.flow)) {
       return { error: `경기가 있는 단계(${s.name})의 흐름은 바꿀 수 없습니다.`, code: 'stage_has_matches', stageId: s.id };
@@ -220,6 +407,21 @@ export function mergeFlowStages(existingRaw: unknown, flowStages: FlowStage[], s
     base.order = s.order;
     if (s.flow) base.flow = JSON.parse(JSON.stringify(s.flow)) as StageFlow;
     else delete base.flow;
+    // 단계별 'BYE를 부전승(11:0)으로 기록에 넣기' (M1b): stage.rules.walkover에 저장해 규칙 단일 설정원을 따른다
+    if (typeof s.byeCountsAsWalkover === 'boolean') {
+      const rules = isObject(base.rules) ? { ...base.rules } : {};
+      rules.walkover = { ...(isObject(rules.walkover) ? rules.walkover : {}), byeCountsAsWalkover: s.byeCountsAsWalkover };
+      base.rules = rules;
+    } else if (isObject(base.rules) && isObject(base.rules.walkover) && 'byeCountsAsWalkover' in base.rules.walkover) {
+      // '대회 규칙 따름'으로 되돌림: 단계 설정을 지운다(빈 walkover·rules도 지운다)
+      const walkover = { ...base.rules.walkover };
+      delete walkover.byeCountsAsWalkover;
+      const rules: Data = { ...base.rules };
+      if (Object.keys(walkover).length > 0) rules.walkover = walkover;
+      else delete rules.walkover;
+      if (Object.keys(rules).length > 0) base.rules = rules;
+      else delete base.rules;
+    }
     out.push(base);
   }
   // 흐름 목록에 없지만 남겨야 하는 기존 단계(경기 없음 → 지운다; 경기 있음 → 위에서 거절)

@@ -16,6 +16,7 @@ import type { MatchesBulkOptions } from '@shared/utils/dataWrites';
 import type { Match, Team, Tournament } from '@shared/types';
 import { showConfirm } from '@shared/utils/confirm';
 import TieDecisionPanel from '../TieDecisionPanel';
+import { auditWrite } from './flowAudit';
 
 /**
  * 단계 진행 (M1a): 단계마다 자리가 어떻게 풀렸는지(정해짐/대기/동률), 다음 단계 경기 만들기, 자리 직접 지정.
@@ -95,14 +96,14 @@ export default function StageFlowRunner({ tournament, matches, participants, tea
   const override = async (stage: FlowStage, slotKey: string, value: string) => {
     const path = `flowOverrides/${stage.id}/${slotKey}`;
     if (value === '__rule') {
-      await updateTournament({ [path]: null });
+      await updateTournament({ [path]: null, ...auditWrite('slot_reset', { stageId: stage.id, slotKey }) });
       setAnnouncement(t(`${k}.overrideReset`));
       return;
     }
     const id = value === '__bye' ? '' : value;
     const issue = checkOverride(ctx, stage.id, slotKey, id, generated, key => destinationHasMatches(stage, key, matches));
     if (issue) { setAnnouncement(t(`${k}.overrideIssues.${issue}`)); return; }
-    const ok = await updateTournament({ [path]: { id, name: names.get(id) || '', at: Date.now() } });
+    const ok = await updateTournament({ [path]: { id, name: names.get(id) || '', at: Date.now() }, ...auditWrite('slot_override', { stageId: stage.id, slotKey, participantId: id }) });
     if (ok === false) { setAnnouncement(t('common.write.tournamentConflict')); return; }
     setAnnouncement(t(`${k}.overrideSaved`, { name: id ? names.get(id) || id : t('common.stageFlow.text.bye') }));
   };

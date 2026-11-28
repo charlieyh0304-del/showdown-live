@@ -3,6 +3,14 @@
  * 저장할 때 shared/rules의 validateFlow와 mergeFlowStages를 쓴다(챗봇과 같은 검증).
  */
 import {
+  CROSS_VARIANTS,
+  presetCrossVariant,
+  presetPotDraw,
+  presetRecordSeed,
+  type CrossVariant,
+  type FlowGroup,
+  type MatchPlace,
+  type RankPlace,
   KO_DEST,
   distributeCross,
   distributeSameRank,
@@ -21,7 +29,7 @@ import {
   type SourceRefKind,
   type StageFlow,
 } from '@shared/rules/progression';
-import { buildFlowTemplate, type FlowTemplateId } from '@shared/rules/flowTemplates';
+import { allPlacesStages, buildFlowTemplate, fifthToEighthStage, quickBuild, type FlowTemplateId, type QuickBuildInput } from '@shared/rules/flowTemplates';
 import { nextPowerOfTwo } from '@shared/rules/seeding';
 
 const nextPowerOfTwoSafe = (n: number) => nextPowerOfTwo(Math.max(2, n));
@@ -201,8 +209,101 @@ export function defaultRef(kind: SourceRefKind, earlier: FlowStage[], participan
       const key = knockoutMatchKeys((ko.flow?.slots ?? []).length, ko.flow?.rounds, ko.flow?.thirdPlace)[0]?.key ?? 'R1-M1';
       return { kind: 'match', stageId: ko.id, matchKey: key, outcome: 'winner' };
     }
+    case 'seed': return withGroups ? { kind: 'seed', stageId: withGroups.id, ranks: [1, 2], index: 1 } : { kind: 'bye' };
+    case 'draw': return { kind: 'draw', pot: 'p2' };
     case 'entrant': return participants[0] ? { kind: 'entrant', id: participants[0].id, name: participants[0].name } : { kind: 'bye' };
     case 'bye': return { kind: 'bye' };
   }
 }
 
+
+// ===== M1b: 교차 변형·기록 재순위·포트 추첨·모든 순위 결정·5~8위·빠른 구성·순위 직접 지정 =====
+
+export type KnockoutSeeding = CrossVariant | 'record_seed' | 'pots';
+export const KNOCKOUT_SEEDINGS: readonly KnockoutSeeding[] = [...CROSS_VARIANTS, 'record_seed', 'pots'];
+
+/** 토너먼트 1라운드 배치 프리셋 (교차 변형 / 기록 재순위 / 조 1위 고정 + 2·3위 풀 추첨). 포트 추첨은 drawSeed를 저장해야 대진이 정해진다. */
+export function applyKnockoutSeeding(draft: Draft, index: number, opts: { sourceStageId: string; perGroup: number; wildcards: number; minGroupSize?: number; seeding: KnockoutSeeding; drawSeed?: string }): Draft {
+  const src = draft.find(s => s.id === opts.sourceStageId);
+  if (!src) return draft;
+  const gids = src.groups.map(g => g.id);
+  const per = Math.max(1, opts.perGroup);
+  const wc = Math.max(0, opts.wildcards);
+  const sizes = src.groups.map(g => g.memberIds.length);
+  const withMin = (refs: SourceRef[]) => refs.map(r => (r.kind === 'bestOfRank' && opts.minGroupSize ? { ...r, minGroupSize: opts.minGroupSize } : r));
+  if (opts.seeding === 'record_seed') {
+    const slots = presetRecordSeed({ stageId: src.id, groupIds: gids, ranks: rangeOf(1, per), groupSizes: sizes.some(n => n > 0) ? sizes : undefined, tierFirst: false, ...(wc ? { extra: { rank: per + 1, count: wc, ...(opts.minGroupSize ? { minGroupSize: opts.minGroupSize } : {}) } } : {}) });
+    return patchFlow(draft, index, { slots, pots: undefined, preset: 'record_seed' });
+  }
+  if (opts.seeding === 'pots') {
+    const pool: SourceRef[] = [...expandRanks(src.id, gids, rangeOf(2, Math.max(2, per))), ...withMin(rangeOf(1, wc).map(i => ({ kind: 'bestOfRank' as const, stageId: src.id, rank: per + 1, index: i })))];
+    const { slots, pots } = presetPotDraw({ fixed: expandRanks(src.id, gids, [1]), pool, potNames: { fixed: '1', pool: '2' } });
+    return patchFlow(draft, index, { slots, pots, draw: { avoidSameGroup: true, ...(opts.drawSeed ? { seed: opts.drawSeed } : {}) }, preset: 'pots' });
+  }
+  const slots = withMin(presetCrossVariant(opts.seeding, { stageId: src.id, groupIds: gids, perGroup: per, wildcards: wc }));
+  return patchFlow(draft, index, { slots, pots: undefined, preset: opts.seeding === 'standard' ? 'cross' : opts.seeding });
+}
+
+/** 모든 순위 결정: 이 토너먼트 단계 뒤에 패자 순위 토너먼트들을 붙인다 (범위 밖은 만들지 않는다) */
+export function applyAllPlaces(draft: Draft, index: number, opts: { idPrefix: string; upTo: number; rangeName: string }): Draft {
+  const s = draft[index];
+  if (s.flow?.generator !== 'knockout') return draft;
+  const withRange: FlowStage = s.flow.places ? s : { ...s, flow: { ...s.flow, places: { from: 1, to: (s.flow.slots ?? []).length } } };
+  const built = allPlacesStages(withRange, { idPrefix: opts.idPrefix, upTo: opts.upTo, names: { range: opts.rangeName } });
+  return reorder([...draft.slice(0, index), ...built, ...draft.slice(index + 1)]);
+}
+
+/** 8강 패자 5~8위 단계 추가 (리그 / 미니 토너먼트 / 단판 2경기) */
+export function addFifthToEighth(draft: Draft, index: number, format: 'league' | 'mini_ko' | 'pairs', opts: { id: string; name: string }): Draft {
+  const s = draft[index];
+  if (s.flow?.generator !== 'knockout') return draft;
+  const stage = fifthToEighthStage(s, format, opts);
+  return reorder([...draft.slice(0, index + 1), stage, ...draft.slice(index + 1)]);
+}
+
+/** 빠른 구성 (등록 조 편성 단계 기준) */
+export function applyQuickBuild(draft: Draft, input: Omit<QuickBuildInput, 'qualifying' | 'groupSizes'>): Draft | null {
+  const qual = draft.find(s => s.groups.length > 0 && (s.type === 'qualifying' || usesRegisteredGroups(s)));
+  if (!qual) return null;
+  const stages = quickBuild({ ...input, qualifying: { id: qual.id, name: qual.name, groups: qual.groups.map(g => ({ id: g.id, name: g.name })) }, groupSizes: qual.groups.map(g => Math.max(1, g.memberIds.length)) });
+  const before = draft.filter(s => s.order < qual.order);
+  return reorder([...before, ...stages.map(s => (s.id === qual.id ? { ...qual, flow: s.flow } : s))]);
+}
+
+export function setRankPlaces(draft: Draft, index: number, rankPlaces: RankPlace[]): Draft {
+  return patchFlow(draft, index, { rankPlaces: rankPlaces.length > 0 ? rankPlaces : undefined });
+}
+
+export function setMatchPlaces(draft: Draft, index: number, matchPlaces: MatchPlace[]): Draft {
+  return patchFlow(draft, index, { matchPlaces: matchPlaces.length > 0 ? matchPlaces : undefined });
+}
+
+export function patchGroup(draft: Draft, index: number, groupId: string, patch: Partial<Pick<FlowGroup, 'legs' | 'places'>>): Draft {
+  const s = draft[index];
+  if (!s.flow?.groups) return draft;
+  return patchFlow(draft, index, {
+    groups: s.flow.groups.map(g => {
+      if (g.id !== groupId) return g;
+      const next: FlowGroup = { ...g, ...patch };
+      if (!next.legs || next.legs <= 1) delete next.legs;
+      if (!next.places) delete next.places;
+      return next;
+    }),
+  });
+}
+
+/** 단계 BYE 집계 (undefined = 대회 규칙) */
+export function setByeCounts(draft: Draft, index: number, value: boolean | undefined): Draft {
+  return draft.map((s, i) => {
+    if (i !== index) return s;
+    const next = { ...s };
+    if (value === undefined) delete next.byeCountsAsWalkover;
+    else next.byeCountsAsWalkover = value;
+    return next;
+  });
+}
+
+export function setPotMembers(draft: Draft, index: number, potId: string, members: SourceRef[]): Draft {
+  const s = draft[index];
+  return patchFlow(draft, index, { pots: (s.flow?.pots ?? []).map(p => (p.id === potId ? { ...p, members } : p)) });
+}

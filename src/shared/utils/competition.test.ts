@@ -54,6 +54,20 @@ describe('computeFinalsSeeding (client finals creation)', () => {
     const inc = [...qual('A'), match({ status: 'pending', groupId: 'A', player1Id: 'A1', player2Id: 'A9' })];
     expect(computeFinalsSeeding(tour(), inc, undefined, 'f').qualification.complete).toBe(false);
   });
+  it("honours the wizard's custom pairings (A1-C2, B1-A2, C1-B2) using the qualifying stage's group order", () => {
+    const stages = [
+      { id: 'q', name: 'Q', order: 0, format: 'round_robin', status: 'completed', type: 'qualifying', groups: [{ id: 'A', name: 'A' }, { id: 'B', name: 'B' }, { id: 'C', name: 'C' }] },
+      { id: 'f', name: 'F', order: 1, format: 'single_elimination', status: 'pending', type: 'finals' },
+    ];
+    const finalsConfig = { bracketArrangement: 'custom', customBracketPairings: [{ position: 1, slot1: 'B1', slot2: 'A2' }, { position: 0, slot1: 'A1', slot2: 'C2' }, { position: 2, slot1: 'C1', slot2: 'B2' }] };
+    const t = tour({ stages, finalsConfig } as unknown as Partial<Tournament>);
+    const s = computeFinalsSeeding(t, [...qual('A'), ...qual('B'), ...qual('C')], 'q', 'f');
+    expect(s.size).toBe(8);
+    expect(s.slots.map(x => x?.id ?? null)).toEqual(['A1', 'C2', 'B1', 'A2', 'C1', 'B2', null, null]);
+    // 진출자와 맞지 않는 대진(없는 조 D)이면 기본 교차 배치
+    const bad = tour({ stages, finalsConfig: { ...finalsConfig, customBracketPairings: [{ position: 0, slot1: 'A1', slot2: 'D2' }] } } as unknown as Partial<Tournament>);
+    expect(computeFinalsSeeding(bad, [...qual('A'), ...qual('B'), ...qual('C')], 'q', 'f').slots.map(x => x?.id ?? null)).not.toEqual(['A1', 'C2', 'B1', 'A2', 'C1', 'B2', null, null]);
+  });
 });
 
 describe('finalRankingRows (B4: champion is the final winner, not the most wins)', () => {
@@ -67,7 +81,11 @@ describe('finalRankingRows (B4: champion is the final winner, not the most wins)
     expect(participantStats(ms)[0].playerId).toBe('a'); // 총 승수로는 a
     const rows = finalRankingRows(ms, tour());
     expect(rows.slice(0, 2).map(r => [r.id, r.place])).toEqual([['b', 1], ['a', 2]]);
-    expect(rows.find(r => r.id === 'x')?.place).toBeNull();
+    // 기본(전원 순위, M1b): 대진에 오르지 못한 예선 탈락자도 결승 뒤 예선 성적순으로 순위를 받는다
+    expect(rows.find(r => r.id === 'x')?.place).toBeGreaterThan(2);
+    // 순위 산출 범위 2위까지 + 범위 밖 '순위 없음'이면 순위가 없다
+    const capped = finalRankingRows(ms, tour({ rules: { finalRanking: { rankingUpTo: 2, outOfRange: 'unranked' } } }));
+    expect(capped.find(r => r.id === 'x')?.place).toBeNull();
   });
 });
 

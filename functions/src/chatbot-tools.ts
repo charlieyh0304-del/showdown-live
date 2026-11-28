@@ -21,7 +21,7 @@ import { createTeamLeague } from "./handlers/create-team-league";
 import { createIndividualTournament } from "./handlers/create-individual-tournament";
 import { runFullSimulation } from "./handlers/run-full-simulation";
 import { setTeamRoster, submitLineup } from "./handlers/team-roster";
-import { defineStageFlow, generateNextStage, getStageFlow, overrideFlowSlot, setStageSeeds } from "./handlers/stage-flow";
+import { defineStageFlow, drawGroupsTool, generateNextStage, getStageFlow, overrideFlowSlot, setFinalPlace, setStageSeeds } from "./handlers/stage-flow";
 
 // ===== Tool Definitions for Claude =====
 
@@ -152,6 +152,7 @@ export const TOOL_DEFINITIONS: Tool[] = [
         date: { type: "string" },
         status: { type: "string", enum: ["draft", "registration", "in_progress", "paused", "completed"] },
         rankingUpTo: { type: "number", description: "순위 표시 범위 (N위까지만 표시). 예: 8 → 1~8위만" },
+        outOfRange: { type: "string", enum: ["unranked", "joint_round", "record"], description: "순위 산출 범위 밖 처리: unranked 순위 없음(도달 라운드 표시) / joint_round 같은 라운드 공동 / record 예선 성적순 (rules.finalRanking.outOfRange)" },
         thirdPlace: { type: "boolean", description: "3/4위 결정전 활성화" },
         fifthToEighth: { type: "boolean", description: "5~8위 결정전 활성화" },
         classificationGroups: { type: "boolean", description: "9위 이하 하위 순위결정전 활성화" },
@@ -375,17 +376,53 @@ export const TOOL_DEFINITIONS: Tool[] = [
   },
   {
     name: "define_stage_flow",
-    description: "대회 단계 흐름 정의(어떤 방식이든 가능, '지원 안 됨' 없음). template 또는 stages 중 하나. template: european(예선 조 → 상위 그룹 1·2위/하위 그룹 3위 이하 → 각 그룹 1·2위 토너먼트 + 나머지 순위 그룹, 모든 참가자 최종 순위), placementTiers(조 상위 perGroup명 토너먼트 + 같은 순위끼리 순위 그룹: 3위 전원 → 9~12위 등), runnerUpPlayoff(조 1위 전원 + playoffRank위 중 상위 directBest명 직행 + 나머지는 결정전 1라운드 승자가 본선 남은 자리). 템플릿은 시작점이고 stages로 모든 자리를 다시 정할 수 있다. stages: [{id?, name, generator:'round_robin'|'knockout', role?:'main'|'playoff'|'classification', groups?:[{name, entrants:[ref...]}] (조별 리그 목적지 조마다 참조 목록), slots?:[ref...] (토너먼트 1라운드 자리 순서, [0]vs[1], [2]vs[3]..., 2의 거듭제곱, 빈 자리는 'BYE' = 부전승 11:0), rounds? (앞 라운드만: 결정전=1), thirdPlace?, places?:{from,to} (이 단계에서 다음 단계로 가지 않는 참가자가 받는 최종 순위 범위), placesPolicy?:'record'|'joint'}]. 예선(조 편성 단계)은 기존 단계 이름/ID로 참조한다. A조 1위 vs F조 2위처럼 이상한 대진도 slots에 그대로 적으면 된다. 참조(ref) 형식: {kind:'rank',stage:'예선',group:'A조',rank:1} = A조 1위 / {kind:'bestOfRank',stage:'예선',rank:2,index:1} = 2위 중 성적 1순위(조 간 비교, groups로 대상 조 제한 가능) / {kind:'match',stage:'2위 결정전',matchKey:'R1-M1',outcome:'winner'|'loser'} = 그 단계 토너먼트 경기 승자·패자(경기 키: R{라운드}-M{번호}, 3/4위전 P3) / {kind:'entrant',participantId} = 참가자 직접 / 'BYE' = 부전승 자리(토너먼트만). stage는 단계 이름 또는 ID. 검증 오류(중복 참조, 없는 조, 뒤 단계 참조, 대진 크기, 순위 범위 겹침)가 있으면 저장하지 않는다. 경기가 있는 단계는 바꾸지 않는다.",
+    description: "대회 단계 흐름 정의(어떤 방식이든 가능, '지원 안 됨' 없음). template 또는 stages 중 하나. template: european(예선 조 → 상위 그룹 1·2위/하위 그룹 3위 이하 → 각 그룹 1·2위 토너먼트 + 나머지 순위 그룹), placementTiers(조 상위 perGroup명 토너먼트 + 같은 순위끼리 순위 그룹), runnerUpPlayoff(조 1위 + playoffRank위 상위 directBest명 직행 + 나머지 결정전), allPlaces(조 상위 perGroup명 모든 순위 결정 토너먼트 + 나머지도 모든 순위 결정), quick(빠른 구성: advancePerGroup, wildcards, mainFormat, mainSeeding, rest, rankingUpTo로 단계·매핑·순위 범위 자동). 템플릿은 시작점이고 stages로 모든 자리를 다시 정할 수 있다. stages: [{id?, name, generator:'round_robin'|'knockout', role?:'main'|'playoff'|'classification', groups?:[{name, entrants:[ref...], legs?(2=같은 상대 두 번), places?:{from,to}(이 조가 정하는 순위)}], slots?:[ref...](토너먼트 1라운드 자리 순서, [0]vs[1] ..., 2의 거듭제곱, 빈 자리 'BYE'=부전승), rounds?(앞 라운드만: 결정전=1), thirdPlace?, places?:{from,to}(다음 단계로 가지 않는 참가자의 최종 순위 범위), placesPolicy?:'record'(기본 고유 순위)|'joint'(공동), placesCriteria?:[기준](경기로 안 갈릴 때 기록 비교), rankPlaces?:[{group?, rank, place}](조 k위 = 최종 p위: 일부 순위는 진출, 나머지는 바로 최종 순위), matchPlaces?:[{matchKey, winner?, loser?}](단판 순위전: R1-M1 승자 17위 패자 18위), legs?, carryOver?:'points'|'matches'(앞 단계 결과 이월: matches = 이미 만난 상대와 다시 경기 안 함), pots?:[{id, name, members:[ref...]}] + 자리 {kind:'draw',pot:'p2'} + draw?:{avoidSameGroup, avoidSameAffiliation, affiliations?, seed?}(조건부 추첨), byeCountsAsWalkover?:boolean(이 단계 BYE를 11:0 부전승으로 기록에 넣기)}]. 예선(조 편성 단계)은 기존 단계 이름/ID로 참조한다. 참조(ref): {kind:'rank',stage:'예선',group:'A조',rank:1} / {kind:'bestOfRank',stage:'예선',rank:3,index:1, groups?, minGroupSize?:4, criteria?:['win_rate','set_difference_per_match','point_difference_per_match'], vsTopN?:2} = 3위 중 1순위(와일드카드) / {kind:'seed',stage:'예선',ranks:[1,2],index:1, tierFirst?:false, extra?:{rank:3,count:2}, criteria?} = 여러 조 진출자를 기록으로 다시 매긴 시드 1번 / {kind:'match',stage:'2위 결정전',matchKey:'R1-M1',outcome:'winner'|'loser'} / {kind:'entrant',participantId} / {kind:'draw',pot} / 'BYE'. 기준 이름: points, wins, win_rate, set_difference, point_difference, set_ratio, point_ratio, points_scored, set_difference_per_match, point_difference_per_match, points_scored_per_match, lot. 검증 오류가 있으면 저장하지 않는다. 경기가 있는 단계는 이름·순위 범위·순위 방식만 바꿀 수 있다(결과 뒤 순위 매핑 수정 → 최종 순위 다시 계산).",
     input_schema: {
       type: "object" as const,
       properties: {
         tournamentId: { type: "string" },
-        template: { type: "string", enum: ["european", "placementTiers", "runnerUpPlayoff"] },
-        perGroup: { type: "number", description: "placementTiers: 조당 토너먼트 진출 인원 (기본 2)" },
+        template: { type: "string", enum: ["european", "placementTiers", "runnerUpPlayoff", "allPlaces", "quick"] },
+        perGroup: { type: "number", description: "placementTiers/allPlaces: 조당 토너먼트 진출 인원 (기본 2)" },
         playoffRank: { type: "number", description: "runnerUpPlayoff: 결정전 대상 순위 (기본 2)" },
         directBest: { type: "number", description: "runnerUpPlayoff: 그 순위 중 직행 인원" },
+        advancePerGroup: { type: "number", description: "quick: 조 k위까지 본선" },
+        wildcards: { type: "object", description: "quick: {rank, count, minGroupSize?, criteria?, vsTopN?} 그 순위 중 성적 상위 count명 추가 진출" },
+        mainFormat: { type: "string", enum: ["knockout", "all_places", "league"], description: "quick: 본선 방식 (all_places = 패자도 아래 순위 토너먼트로 모든 순위 결정)" },
+        mainSeeding: { type: "string", enum: ["standard", "adjacent", "skip", "fold", "same_rank_pairs", "record_seed"], description: "quick: 본선 1라운드 배치. standard 교차(표준 시드), adjacent A↔B·C↔D, skip A↔C·B↔D, fold 접기(A1-P2), same_rank_pairs 조 1위끼리, record_seed 기록 재순위(1:16, 8:9 …)" },
+        thirdPlace: { type: "boolean", description: "quick: 3/4위전 (기본 true)" },
+        rest: { type: "array", items: { type: "object", properties: { size: { type: "number" }, format: { type: "string", enum: ["league", "knockout", "all_places", "pairs"] } } }, description: "quick: 본선에 못 간 사람을 조 순위 → 기록순으로 나눈 순위 범위 목록 (size 0 = 남은 전원). 예: [{size:8,format:'league'},{size:8,format:'knockout'}] = 17~24위 리그, 25~32위 토너먼트. 불균등 가능" },
+        rankingUpTo: { type: "number", description: "N위까지만 경기로 순위 결정(범위 밖 순위 결정 단계는 만들지 않음). 대회 규칙 finalRanking.rankingUpTo에 저장" },
+        outOfRange: { type: "string", enum: ["unranked", "joint_round", "record"], description: "범위 밖 처리 (대회 규칙 finalRanking.outOfRange에 저장)" },
         stages: { type: "array", items: { type: "object" }, description: "단계 목록 (위 설명)" },
       },
+      required: ["tournamentId"],
+    },
+  },
+  {
+    name: "draw_groups",
+    description: "첫 예선 조 편성 추첨(제약 포함, 저장된 seed로 재현). groupCount 또는 groupSizes(조마다 인원), fixed:[{participantId|name, group:'A', position:1}](개최지 A1, 전년도 우승 L1 고정), rankingText(순위표 붙여넣기: 한 줄에 한 명 '1. 홍길동 (서울)') 또는 ranking:[이름/ID](스네이크 시드: 1→A, 2→B …, 마지막 조에서 거꾸로), seedCount(순위표에서 시드로 쓸 인원), avoidSameAffiliation(같은 시·도/국가/클럽은 다른 조, 소속은 선수 club 또는 순위표 괄호), lotSeed. 예선 경기가 이미 있으면 바꾸지 않는다.",
+    input_schema: {
+      type: "object" as const,
+      properties: {
+        tournamentId: { type: "string" },
+        groupCount: { type: "number" },
+        groupSizes: { type: "array", items: { type: "number" } },
+        fixed: { type: "array", items: { type: "object", properties: { participantId: { type: "string" }, name: { type: "string" }, group: { type: "string" }, position: { type: "number" } } } },
+        rankingText: { type: "string" },
+        ranking: { type: "array", items: { type: "string" } },
+        seedCount: { type: "number" },
+        avoidSameAffiliation: { type: "boolean" },
+        lotSeed: { type: "string" },
+      },
+      required: ["tournamentId"],
+    },
+  },
+  {
+    name: "set_final_place",
+    description: "결과 뒤 관리자 순위 조정(기록이 남고, 다시 계산해도 유지): participantId/participantName을 place위로 옮긴다(그 자리의 사람과 맞바꿈). reset:true면 되돌리기. dnp:true면 불참(최종 순위에서만 빠지고 아래 순위를 당긴다. 남은 경기는 자동으로 부전패 처리되지 않으니 경기마다 기권/불참 부전승으로 따로 기록해야 조·진출이 진행된다), dnp:false면 해제. note에 사유.",
+    input_schema: {
+      type: "object" as const,
+      properties: { tournamentId: { type: "string" }, participantId: { type: "string" }, participantName: { type: "string" }, place: { type: "number" }, reset: { type: "boolean" }, dnp: { type: "boolean" }, note: { type: "string" } },
       required: ["tournamentId"],
     },
   },
@@ -896,6 +933,12 @@ export async function executeTool(
 
       case "override_flow_slot":
         return await overrideFlowSlot(input);
+
+      case "draw_groups":
+        return await drawGroupsTool(input);
+
+      case "set_final_place":
+        return await setFinalPlace(input);
 
       case "shift_schedule":
         return await shiftSchedule(input);
