@@ -1,4 +1,7 @@
-import { it, expect, describe } from 'vitest';
+import { it, expect, describe, vi } from 'vitest';
+
+// CI에는 Firebase 환경 변수가 없다. useChatbot이 불러오는 firebase 설정을 가짜로 바꾼다.
+vi.mock('../config/firebase', () => ({ database: {}, auth: { currentUser: null }, authReady: Promise.resolve(), default: {} }));
 import { createElement as h, isValidElement, type ReactElement, type ReactNode } from 'react';
 import { renderToString } from 'react-dom/server';
 import type { TFunction } from 'i18next';
