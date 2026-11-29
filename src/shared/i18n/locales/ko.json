@@ -482,10 +482,7 @@
       "voiceInput": "음성 입력",
       "listening": "듣고 있습니다...",
       "messagePlaceholder": "메시지를 입력하세요...",
-      "voiceResponseOn": "🔊 음성 응답 ON",
-      "voiceResponseOff": "🔇 음성 응답 OFF",
-      "voiceResponseOnAriaLabel": "음성 응답 끄기",
-      "voiceResponseOffAriaLabel": "음성 응답 켜기",
+      "voice": {"toggle": "음성 대화", "unsupported": "이 브라우저는 음성 인식을 지원하지 않습니다. 글자로 입력해 주세요. 최신 Chrome·Edge·Safari에서 쓸 수 있습니다.", "noTts": "이 브라우저는 음성 출력을 지원하지 않아 답은 화면과 화면낭독기로만 전합니다.", "region": "음성 대화", "status": "음성 대화: {{phase}}", "phase": {"off": "꺼짐", "listening": "듣는 중", "thinking": "생각 중", "speaking": "말하는 중", "paused": "일시정지"}, "awaitingHint": "적용, 취소, 다시 중 하나로 말하세요. 버튼을 눌러도 됩니다.", "heard": "들은 말: {{text}}", "main": {"pause": "일시정지", "bargeIn": "말 끊고 말하기", "resume": "다시 듣기"}, "mainAria": {"pause": "음성 대화 일시정지 (마이크 끄기)", "bargeIn": "읽기 끊고 바로 말하기", "resume": "음성 대화 다시 듣기 (마이크 켜기)"}, "exit": "음성 대화 종료", "readFull": "답 전체 읽기", "stopHint": "읽는 중에 '그만'이나 '멈춰'라고 말하거나 '말 끊고 말하기'를 누르면 끊깁니다. '음성 대화 종료'라고 말하면 끝납니다.", "stopHintButton": "읽는 중에 끊으려면 '말 끊고 말하기'를 누르세요(이 브라우저는 읽는 동안 듣지 못합니다). '음성 대화 종료'라고 말하면 끝납니다.", "safety": "심판·관계자: 경기 중 경기대 근처에서는 쓰지 마세요. 쇼다운은 소리로 하는 경기라 선수에게 방해가 됩니다.", "privacy": "녹음은 저장하지 않습니다. 음성은 브라우저 내장 인식기로만 가며, 일부 브라우저(예: Chrome)는 인식을 위해 음성을 브라우저 회사 서버로 보냅니다.", "settings": "음성 설정", "output": "답을 음성으로 읽기 (끄면 화면낭독기가 답을 읽고 음성 입력만 씁니다)", "keywordBargeIn": "읽는 중에도 '그만'·'멈춰' 듣기", "readFullSetting": "긴 답도 끝까지 읽기", "rate": "말 빠르기", "rateValue": "{{rate}}배", "extraApply": "'적용'으로 알아들을 말 더하기 (쉼표로 구분)", "extraCancel": "'취소'로 알아들을 말 더하기 (쉼표로 구분)", "errors": {"permission": "마이크 권한이 거부되어 음성 대화를 껐습니다. 브라우저 설정에서 마이크를 허용한 뒤 다시 켜세요.", "noMic": "마이크를 찾지 못해 음성 대화를 껐습니다.", "network": "음성 인식 연결이 끊겨 일시정지했습니다. '다시 듣기'를 누르세요.", "generic": "음성 인식이 멈춰 일시정지했습니다. '다시 듣기'를 누르세요."}, "phrases": {"ask": "적용할까요? 적용, 취소, 다시 중 하나로 말해 주세요.", "notUnderstood": "잘 알아듣지 못했습니다. 적용, 취소, 다시 중 하나로 말해 주세요. 화면의 버튼을 눌러도 됩니다.", "more": "자세한 내용은 화면에 있습니다.", "expired": "확인 시간이 지났습니다. 다시 요청해 주세요."}},
       "tools": {
         "listTournaments": "대회 조회", "getTournament": "대회 상세", "listPlayers": "선수 조회",
         "listMatches": "경기 조회", "listCourts": "코트 조회", "listReferees": "심판 조회",

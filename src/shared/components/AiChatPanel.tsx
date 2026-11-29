@@ -1,8 +1,11 @@
-import { useState, useRef, useEffect, useCallback } from 'react';
-import { useParams } from 'react-router-dom';
+import { useState, useRef, useEffect, useCallback, useMemo } from 'react';
+import { useLocation, useParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { useChatbot, confirmPreviewId, type ChatRole, type ChatMessage, type ChatAction, type LocalChatResponder } from '../hooks/useChatbot';
 import ConfirmationCard from './ConfirmationCard';
+import { useVoiceConversation } from './voice/useVoiceConversation';
+import { VoiceConversationSection, VoiceModeToggle } from './voice/VoiceConversationControls';
+import { browserStorage, deviceVoiceSpeaksReplies, loadVoiceSettings, replyAnnouncement, sanitizeVoiceSettings, saveVoiceSettings, speechLang, type VoicePhrases, type VoiceSettings } from './voice/voiceLoop';
 
 const SANITIZE_CONFIG = {
   ALLOWED_TAGS: ['br', 'hr', 'table', 'thead', 'tbody', 'tr', 'td', 'th', 'ul', 'ol', 'li', 'b', 'strong', 'i', 'em', 'code', 'pre', 'p', 'span', 'div', 'h2', 'h3', 'h4'],
@@ -125,12 +128,45 @@ interface AiChatPanelProps {
 }
 
 export default function AiChatPanel({ userRole, contextInfo, localResponder }: AiChatPanelProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const { id: tournamentId } = useParams<{ id: string }>();
+  const { pathname } = useLocation();
   const { messages, isLoading, elapsedSec, sendMessage, cancelRequest, clearChat, resolveConfirmation } = useChatbot(userRole, tournamentId, contextInfo, localResponder);
 
   const [isOpen, setIsOpen] = useState(false);
   const [input, setInput] = useState('');
+
+  // 음성 대화 모드 (M-V1): 기본 꺼짐, 기기별로 기억
+  const [voiceSettings, setVoiceSettings] = useState<VoiceSettings>(() => loadVoiceSettings(browserStorage()));
+  const [showVoiceUnsupported, setShowVoiceUnsupported] = useState(false);
+  const updateVoiceSettings = useCallback((patch: Partial<VoiceSettings>) => {
+    setVoiceSettings(prev => {
+      const next = sanitizeVoiceSettings({ ...prev, ...patch });
+      saveVoiceSettings(browserStorage(), next);
+      return next;
+    });
+  }, []);
+  const voicePhrases = useMemo<VoicePhrases>(() => ({
+    ask: t('common.aiChat.voice.phrases.ask'), notUnderstood: t('common.aiChat.voice.phrases.notUnderstood'),
+    more: t('common.aiChat.voice.phrases.more'), expired: t('common.aiChat.voice.phrases.expired'),
+  }), [t]);
+  // 화면낭독기가 읽는 상태 문구가 마이크로 다시 들어오면 버린다
+  const voiceEchoRefs = useMemo(() => [
+    ...(['listening', 'thinking', 'speaking', 'paused'] as const).map(ph => t('common.aiChat.voice.status', { phase: t(`common.aiChat.voice.phase.${ph}`) })),
+    t('common.aiChat.voice.awaitingHint'),
+  ], [t]);
+  const voice = useVoiceConversation({
+    settings: voiceSettings, lang: speechLang(i18n.language), phrases: voicePhrases, echoRefs: voiceEchoRefs,
+    panelOpen: isOpen, routeKey: pathname, messages, busy: isLoading, sendMessage, resolveConfirmation,
+    onDisable: () => updateVoiceSettings({ enabled: false }),
+  });
+  const voiceOutput = voiceSettings.output && voice.ttsSupported;
+  /** 기기 음성이 답을 읽는 단계 — 같은 답을 알림 영역에 넣지 않고 초점도 옮기지 않는다(화면낭독기와 겹쳐 읽지 않게).
+   *  일시정지 중에는 기기 음성이 읽지 않으므로 예전처럼 알리고 초점을 옮긴다 */
+  const voiceSpeaksReplies = deviceVoiceSpeaksReplies(voice.state.phase, voiceOutput);
+  /** 일시정지 전에 기기 음성이 이미 읽은 답 — 일시정지했다고 다시 알리지 않는다 */
+  const voiceReplyPresented = voiceOutput && voice.state.phase === 'paused' && voice.state.replyPresented;
+  const voiceModeOn = voiceSettings.enabled && voice.supported;
   const [domPurify, setDomPurify] = useState<typeof import('dompurify').default | null>(null);
   useEffect(() => {
     if (isOpen && !domPurify && typeof window !== 'undefined') {
@@ -171,7 +207,7 @@ export default function AiChatPanel({ userRole, contextInfo, localResponder }: A
   // 응답 도착 후 포커스 복원 (isLoading true→false 전환 시만)
   const prevLoading = useRef(false);
   useEffect(() => {
-    if (prevLoading.current && !isLoading && isOpen) {
+    if (prevLoading.current && !isLoading && isOpen && !voiceSpeaksReplies) {
       // 스크린리더 가상커서 이동 방지: setTimeout으로 지연
       setTimeout(() => {
         // 확인이 필요한 변경이 왔으면 미리보기 문장으로 초점을 옮긴다(낭독 후 Tab → 적용/취소)
@@ -185,7 +221,7 @@ export default function AiChatPanel({ userRole, contextInfo, localResponder }: A
       }, 100);
     }
     prevLoading.current = isLoading;
-  }, [isLoading, isOpen]);
+  }, [isLoading, isOpen, voiceSpeaksReplies]);
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
@@ -238,7 +274,6 @@ export default function AiChatPanel({ userRole, contextInfo, localResponder }: A
 
   // 음성 입력 (Speech Recognition)
   const [isListening, setIsListening] = useState(false);
-  const [voiceEnabled, setVoiceEnabled] = useState(false); // TTS on/off
   const recognitionRef = useRef<SpeechRecognition | null>(null);
   const speechSupported = typeof window !== 'undefined' && ('SpeechRecognition' in window || 'webkitSpeechRecognition' in window);
 
@@ -248,7 +283,8 @@ export default function AiChatPanel({ userRole, contextInfo, localResponder }: A
   }, []);
 
   const startListening = useCallback(() => {
-    if (!speechSupported || isLoading) return;
+    // 음성 대화 모드가 켜져 있으면 그쪽이 마이크를 쓴다 (패널을 열면 바로 듣는다)
+    if (!speechSupported || isLoading || voiceModeOn) return;
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SR) return;
     const recognition = new SR();
@@ -269,28 +305,25 @@ export default function AiChatPanel({ userRole, contextInfo, localResponder }: A
     recognitionRef.current = recognition;
     recognition.start();
     setIsListening(true);
-  }, [speechSupported, isLoading]);
+  }, [speechSupported, isLoading, voiceModeOn]);
+
+  const toggleVoiceMode = useCallback(() => {
+    if (!voice.supported) { setShowVoiceUnsupported(true); return; }
+    if (voiceSettings.enabled) voice.exit();
+    else {
+      // 받아쓰기 마이크가 켜져 있으면 끈다(버튼이 숨겨져 끌 수 없고, 음성 대화와 마이크를 다툰다). 받아쓴 말은 보내지 않는다
+      const r = recognitionRef.current;
+      recognitionRef.current = null;
+      try { r?.abort(); } catch { /* 이미 끝남 */ }
+      setIsListening(false);
+    }
+    updateVoiceSettings({ enabled: !voiceSettings.enabled });
+  }, [voice, voiceSettings.enabled, updateVoiceSettings]);
 
   const toggleListening = useCallback(() => {
     if (isListening) stopListening();
     else startListening();
   }, [isListening, stopListening, startListening]);
-
-  // 음성 출력 (TTS) — AI 응답 자동 읽기
-  useEffect(() => {
-    if (!voiceEnabled || messages.length === 0) return;
-    const last = messages[messages.length - 1];
-    if (last.role !== 'assistant' || last.content.startsWith('⚠️') || last.content.startsWith('⛔')) return;
-
-    const text = last.content.slice(0, 500); // 너무 긴 응답은 잘라서 읽기
-    if ('speechSynthesis' in window) {
-      window.speechSynthesis.cancel();
-      const utterance = new SpeechSynthesisUtterance(text);
-      utterance.lang = 'ko-KR';
-      utterance.rate = 1.1;
-      window.speechSynthesis.speak(utterance);
-    }
-  }, [messages, voiceEnabled]);
 
   // 음성 입력 완료 후 자동 전송
   useEffect(() => {
@@ -449,9 +482,7 @@ export default function AiChatPanel({ userRole, contextInfo, localResponder }: A
 
       {/* 스크린리더: 마지막 AI 응답만 알림 (가상커서 이동 없이) */}
       <div aria-live="polite" aria-atomic="true" className="sr-only">
-        {messages.length > 0 && messages[messages.length - 1].role === 'assistant' && !isLoading
-          ? messages[messages.length - 1].content.slice(0, 200)
-          : isLoading ? t('common.aiChat.processing') : ''}
+        {replyAnnouncement(messages[messages.length - 1], isLoading, voiceSpeaksReplies, t('common.aiChat.processing'), voiceReplyPresented)}
       </div>
 
       <div ref={scrollRef} className="flex-1 overflow-y-auto px-3 py-3 space-y-4" style={{ minHeight: 0 }} role="log" aria-live="off">
@@ -498,9 +529,14 @@ export default function AiChatPanel({ userRole, contextInfo, localResponder }: A
         )}
       </div>
 
+      {voiceModeOn && (
+        <VoiceConversationSection t={t} settings={voiceSettings} ttsSupported={voice.ttsSupported} state={voice.state} interim={voice.interim}
+          onMain={voice.main} onExit={toggleVoiceMode} onReadFull={voice.readFull} onSettings={updateVoiceSettings} />
+      )}
+
       <div className="border-t border-gray-700 px-3 py-3 flex-shrink-0 bg-gray-900/95">
         <div className="flex gap-2 items-end">
-          {speechSupported && (
+          {speechSupported && !voiceModeOn && (
             <button
               onClick={toggleListening}
               className={`flex-shrink-0 rounded-full w-10 h-10 flex items-center justify-center text-lg transition-colors ${isListening ? 'bg-red-600 animate-pulse text-white' : 'bg-gray-700 hover:bg-gray-600 text-gray-300'}`}
@@ -524,14 +560,7 @@ export default function AiChatPanel({ userRole, contextInfo, localResponder }: A
           )}
         </div>
         <div className="flex justify-end mt-1">
-          <button
-            onClick={() => { setVoiceEnabled(v => !v); if (voiceEnabled) window.speechSynthesis?.cancel(); }}
-            className="text-[10px] text-gray-500 hover:text-gray-300 px-1"
-            aria-label={voiceEnabled ? t('common.aiChat.voiceResponseOnAriaLabel') : t('common.aiChat.voiceResponseOffAriaLabel')}
-            aria-pressed={voiceEnabled}
-          >
-            {voiceEnabled ? t('common.aiChat.voiceResponseOn') : t('common.aiChat.voiceResponseOff')}
-          </button>
+          <VoiceModeToggle t={t} enabled={voiceModeOn} supported={voice.supported} showUnsupported={showVoiceUnsupported} error={voice.state.error} onToggle={toggleVoiceMode} />
         </div>
       </div>
     </div>
