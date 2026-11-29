@@ -194,7 +194,7 @@ export async function simulateMatches(input: Record<string, unknown>, executeToo
               const gName = g.scorer === 1 ? lwP1n : lwP2n;
               lwHistory.push({
                 time: lwFmt(lwTime), set: lwSi + 1, scoringPlayer: gName, actionPlayer: g.goal ? gName : (g.scorer === 1 ? lwP2n : lwP1n),
-                actionType: g.goal ? "goal" : "foul", actionLabel: `골든골 ${g.goal ? `${gName} 골` : "foul"}`, points: g.goal ? 2 : 1,
+                actionType: g.goal ? "goal" : "foul", actionLabel: `${ex.golden ? "골든골 " : ""}${g.goal ? `${gName} 골` : "foul"}`, points: g.goal ? 2 : 1,
                 server: "", serveNumber: 0, scoreBefore: g.before, scoreAfter: g.after, serverSide: "",
               });
             }
@@ -406,7 +406,7 @@ export async function simulateMatches(input: Record<string, unknown>, executeToo
             const gName = g.scorer === 1 ? p1n : p2n;
             history.push({
               time: fmt(t), set: si + 1, scoringPlayer: gName, actionPlayer: g.goal ? gName : (g.scorer === 1 ? p2n : p1n),
-              actionType: g.goal ? "goal" : "foul", actionLabel: `골든골 ${g.goal ? `${gName} 골 득점` : "foul"}`, points: g.goal ? 2 : 1,
+              actionType: g.goal ? "goal" : "foul", actionLabel: `${ex.golden ? "골든골 " : ""}${g.goal ? `${gName} 골 득점` : "foul"}`, points: g.goal ? 2 : 1,
               server: "", serveNumber: 0, scoreBefore: g.before, scoreAfter: g.after, serverSide: currentServer,
             });
           }

@@ -9,7 +9,7 @@ import {
   addReferee, deleteReferee, updateReferee, bulkAssignReferees,
   updatePlayer, addTeam, updateTeam, deleteTeam, resetSchedule,
 } from "./handlers/crud";
-import { createTournament, updateTournament, deleteTournament } from "./handlers/tournaments";
+import { createTournament, updateTournament, updateRules, deleteTournament } from "./handlers/tournaments";
 import { addMatch, updateMatch, deleteMatch } from "./handlers/matches";
 import { addPlayersBulk, deletePlayer } from "./handlers/players";
 import { generateRoundRobin, shiftSchedule, moveMatchesToCourt, generateSchedule } from "./handlers/schedule";
@@ -176,6 +176,48 @@ export const TOOL_DEFINITIONS: Tool[] = [
             noSubstituteInjury: { type: "string", enum: ["retirement", "manual"] },
           },
         },
+      },
+      required: ["tournamentId"],
+    },
+  },
+
+  {
+    name: "update_rules",
+    description: "경기 규칙 바꾸기 (대회 전체 또는 stageId 스테이지). 승점 체계(pointsPreset 또는 standingsPoints), 동률 기준(tiebreakPreset 또는 tiebreakCriteria 순서 자유 + restartForRemaining + unresolved), 경기 포기(기권) 처리(retirementMode), 조 불참 처리(dnpGroupPolicy), 시간 종료 처리(timeExpiryMode, 경기 전체 시간 제한일 때), 경기별 점수 규칙(matchScoring: 결승만 5세트 등). 바꿀 항목만 전달. 프리셋은 시작점이며 연맹 형식이 표준이 아니다.",
+    input_schema: {
+      type: "object" as const,
+      properties: {
+        tournamentId: { type: "string" },
+        stageId: { type: "string", description: "이 스테이지만 (없으면 대회 전체)" },
+        pointsPreset: { type: "string", enum: ["win_loss", "three_one_zero", "ec2008", "team_league", "per_set"], description: "승점 프리셋: win_loss 1/0, three_one_zero 3/1/0, ec2008 세트 스코어별 4/3/1/0(2:0 4, 2:1 3, 1:2 1, 0:2 0), team_league 3/2/1/0(3:0·3:1 3, 3:2 2, 2:3 1), per_set 이긴 세트당 1점" },
+        standingsPoints: {
+          type: "object",
+          description: "승점 값 직접 지정 (바꿀 항목만). system: match(승/패) | by_sets(세트 스코어별: win=완승, winDecider=결정 세트 승, lossDecider=결정 세트 패, loss=완패, bySetScore {\"3-1\": 3}로 직접) | per_set(perSet = 이긴 세트당). walkoverWin 부전승, forfeitLoss 부전패(-1 가능), doubleForfeit 쌍방 불참",
+          properties: {
+            system: { type: "string", enum: ["match", "by_sets", "per_set"] },
+            win: { type: "number" }, draw: { type: "number" }, loss: { type: "number" },
+            winDecider: { type: "number" }, lossDecider: { type: "number" }, perSet: { type: "number" },
+            walkoverWin: { type: "number" }, forfeitLoss: { type: "number" }, doubleForfeit: { type: "number" },
+            bySetScore: { type: "object", description: "세트 스코어별 승점 표, 키 \"이긴 세트-진 세트\"" },
+          },
+        },
+        tiebreakPreset: { type: "string", enum: ["ibsa_round_robin", "ibsa_multi_stage", "ec2020", "svd", "bologna", "kbsa", "willcup2021", "leaguecup2020"], description: "실제 대회 규정의 동률 순서 (예: kbsa = 승점 → 세트 득실 → 골 득실 → 승자승)" },
+        tiebreakCriteria: {
+          type: "array",
+          items: { type: "string", enum: ["points", "wins", "win_rate", "head_to_head", "h2h_wins", "h2h_set_difference", "h2h_set_ratio", "h2h_point_difference", "h2h_point_ratio", "set_difference", "point_difference", "points_scored", "points_conceded", "set_ratio", "point_ratio", "age_younger", "age_older", "admin_decision", "lot"] },
+          description: "동률 기준 순서 (자유). h2h_* = 동률인 선수끼리의 경기만(승자승·세트·점수). points_scored 다득점, points_conceded 최소 실점, age_younger/age_older 나이(출생 연도는 관리자 화면에서만 비공개로 입력, 나이로 정한 순서는 관리자가 확정), admin_decision 관리자 결정, lot 추첨",
+        },
+        restartForRemaining: { type: "boolean", description: "3명 이상 동률이 일부만 갈려 남은 사람에게 처음 기준부터 다시 적용(true, IBSA) / 다음 기준부터 계속(false)" },
+        unresolved: { type: "string", enum: ["admin_decision", "lot", "playoff"], description: "기준을 다 써도 같을 때" },
+        retirementMode: { type: "string", enum: ["keep_played", "keep_sets", "as_walkover", "as_recorded"], description: "부상 기권: keep_played 얻은 점수·세트 유지(IBSA 11:5, 7:11, 0:11) / keep_sets 이긴 세트만 유지(1세트 승 후 기권 → 1:2 패) / as_walkover 점수 취소 / as_recorded 기록 그대로. 실격은 항상 모든 세트 목표 점수:0" },
+        dnpGroupPolicy: { type: "string", enum: ["forfeit", "remove"], description: "조 경기 불참(DNP): forfeit 조에 남기고 남은 경기 모두 부전패(IBSA) / remove 조에서 빼고 조 경기 무효" },
+        timeExpiryMode: { type: "string", enum: ["match_leader", "finish_set", "completed_sets", "set_then_golden"], description: "경기 전체 시간이 끝났을 때: match_leader 진행 중 세트 앞선 쪽(기본) / finish_set 진행 중 세트는 끝까지, 1:1이면 다음 세트 골든골(서울시장배) / completed_sets 끝난 세트만(2세트 중 만료 → 1세트 승자 1:0) / set_then_golden 앞선 쪽이 세트를 가져가고 1:1이면 골든볼" },
+        matchScoring: {
+          type: "array",
+          description: "이 경기만 다르게: [{target:'final', setsToWin:3}] = 결승만 5세트, third_place = 3/4위전, key:<경기 키> = 흐름 경기(예 key:R2-M1, 그 스테이지 stageId와 함께)",
+          items: { type: "object", properties: { target: { type: "string" }, setsToWin: { type: "number" }, winScore: { type: "number" } }, required: ["target"] },
+        },
+        clearMatchScoring: { type: "array", items: { type: "string" }, description: "지울 경기별 규칙 대상 (예: ['final'])" },
       },
       required: ["tournamentId"],
     },
@@ -741,7 +783,7 @@ export const TOOL_DEFINITIONS: Tool[] = [
         goldenGoalMode: { type: "string", enum: ["next_point", "goal_only"], description: "시간 만료 시 동점이면 골든골: next_point(다음 1점, 반칙 포함 — IBSA 기본) / goal_only(다음 골만 인정)" },
         ibsaSanctioned: { type: "boolean", description: "IBSA 승인 대회 (시간 제한을 쓰면 관리자 화면에서 경고)" },
         seeds: { type: "array", items: { type: "string" }, description: "탑시드 팀명 목록" },
-        tiebreakerRules: { type: "array", items: { type: "string", enum: ["points", "wins", "head_to_head", "set_difference", "point_difference", "points_for", "points_scored", "set_ratio", "point_ratio", "lot"] }, description: "동률 기준 순서. 사용자가 정한 경우에만 전달. 승점(points)은 항상 첫 기준. 지정하지 않으면 대회 규칙 기본값: 승점 → 상대 전적 → 세트 득실 → 점수 득실 → 득점, 그래도 같으면 관리자 결정" },
+        tiebreakerRules: { type: "array", items: { type: "string", enum: ["points", "wins", "win_rate", "head_to_head", "h2h_wins", "h2h_set_difference", "h2h_set_ratio", "h2h_point_difference", "h2h_point_ratio", "set_difference", "point_difference", "points_for", "points_scored", "points_conceded", "set_ratio", "point_ratio", "age_younger", "age_older", "admin_decision", "lot"] }, description: "동률 기준 순서 (자유, 승자승을 맨 뒤에 둘 수도 있다). h2h_* = 동률 선수끼리의 경기만. 사용자가 정한 경우에만 전달. 승점(points)은 항상 첫 기준(승점 없이 시작하려면 만든 뒤 update_rules). 지정하지 않으면 대회 규칙 기본값: 승점 → 상대 전적 → 세트 득실 → 점수 득실 → 득점, 그래도 같으면 관리자 결정" },
       },
       required: ["name", "date", "teams"],
     },
@@ -797,7 +839,7 @@ export const TOOL_DEFINITIONS: Tool[] = [
         rankingSetsToWin: { type: "number", description: "순위 결정전 세트 수 (3세트=2, 5세트=3). 미지정 시 예선과 동일" },
         rankingWinScore: { type: "number", description: "순위 결정전 승리 점수. 미지정 시 예선과 동일" },
         seeds: { type: "array", items: { type: "string" }, description: "탑시드 선수명 목록" },
-        tiebreakerRules: { type: "array", items: { type: "string", enum: ["points", "wins", "head_to_head", "set_difference", "point_difference", "points_for", "points_scored", "set_ratio", "point_ratio", "lot"] }, description: "동률 기준 순서. 사용자가 정한 경우에만 전달. 승점(points)은 항상 첫 기준. 지정하지 않으면 대회 규칙 기본값: 승점 → 상대 전적 → 세트 득실 → 점수 득실 → 득점, 그래도 같으면 관리자 결정" },
+        tiebreakerRules: { type: "array", items: { type: "string", enum: ["points", "wins", "win_rate", "head_to_head", "h2h_wins", "h2h_set_difference", "h2h_set_ratio", "h2h_point_difference", "h2h_point_ratio", "set_difference", "point_difference", "points_for", "points_scored", "points_conceded", "set_ratio", "point_ratio", "age_younger", "age_older", "admin_decision", "lot"] }, description: "동률 기준 순서 (자유, 승자승을 맨 뒤에 둘 수도 있다). h2h_* = 동률 선수끼리의 경기만. 사용자가 정한 경우에만 전달. 승점(points)은 항상 첫 기준(승점 없이 시작하려면 만든 뒤 update_rules). 지정하지 않으면 대회 규칙 기본값: 승점 → 상대 전적 → 세트 득실 → 점수 득실 → 득점, 그래도 같으면 관리자 결정" },
         // 라운드별 세트 오버라이드
         roundOverrideFromRound: { type: "number", description: "세트 수 변경 시작 라운드 (4강=4, 결승=2)" },
         roundOverrideSetsToWin: { type: "number", description: "변경될 세트 수 (5세트=3)" },
@@ -880,6 +922,9 @@ export async function executeTool(
 
       case "update_tournament":
         return await updateTournament(input);
+
+      case "update_rules":
+        return await updateRules(input);
 
       case "delete_tournament":
         return await deleteTournament(input.tournamentId as string, input.adminPin as string);

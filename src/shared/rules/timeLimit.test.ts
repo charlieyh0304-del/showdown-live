@@ -50,9 +50,9 @@ function started(limitMin = 10, now = 1_000): MatchClock {
 
 describe('timeLimitOf (rules → clock config)', () => {
   it('defaults: off, per_match, next_point (IBSA)', () => {
-    expect(timeLimitOf(R)).toEqual({ enabled: false, limitMs: 0, unit: 'per_match', goldenGoalMode: 'next_point' });
-    expect(timeLimitOf({ timeLimitSeconds: 1800, timeLimitUnit: 'per_set', goldenGoalMode: 'goal_only' }))
-      .toEqual({ enabled: true, limitMs: 1_800_000, unit: 'per_set', goldenGoalMode: 'goal_only' });
+    expect(timeLimitOf(R)).toEqual({ enabled: false, limitMs: 0, unit: 'per_match', goldenGoalMode: 'next_point', expiryMode: 'match_leader' });
+    expect(timeLimitOf({ timeLimitSeconds: 1800, timeLimitUnit: 'per_set', goldenGoalMode: 'goal_only', timeExpiryMode: 'finish_set' }))
+      .toEqual({ enabled: true, limitMs: 1_800_000, unit: 'per_set', goldenGoalMode: 'goal_only', expiryMode: 'finish_set' });
     expect(timeLimitOf({ timeLimitSeconds: -5 }).enabled).toBe(false);
   });
 });

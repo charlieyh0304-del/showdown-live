@@ -43,6 +43,8 @@ export function detectLiveEvents(
   for (const m of next) {
     const p = before.get(m.id);
     if (!p) continue;
+    // 무효 경기(불참 remove 정책)는 결과가 아니다: 경기 종료를 알리지 않는다
+    if (m.voided === true) continue;
     const rules = scoringOf(m);
     if (p.status !== 'completed' && m.status === 'completed') {
       const ds = decidedSets(m, rules);

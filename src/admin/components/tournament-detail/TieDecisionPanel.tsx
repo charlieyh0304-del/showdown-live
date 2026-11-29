@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { showError } from '@shared/utils/toast';
-import { tiebreakDecisionKey } from '@shared/rules/competitionRules';
-import type { UnresolvedTie } from '@shared/rules/tiebreak';
+import { AGE_CRITERIA, tiebreakDecisionKey } from '@shared/rules/competitionRules';
+import { ageOrderSuggestion, type UnresolvedTie } from '@shared/rules/tiebreak';
+import { usePlayerBirthYears } from '@shared/hooks/useFirebase';
 
 /**
  * 진출 경계에서 동률 규칙으로 풀리지 않은 동률을 관리자가 정하는 패널 (M0c).
@@ -10,16 +11,22 @@ import type { UnresolvedTie } from '@shared/rules/tiebreak';
  * (클라이언트 순위표와 서버 generate_finals 모두).
  * 접근성: 제목, 목록(ol), 항목마다 위/아래 이동 버튼(선수 이름을 포함한 라벨), 결과는 aria-live로 알린다.
  * 저장하면 동률이 풀려 목록이 사라지므로, 알림 영역은 항상 남겨 두고 확정 안내 문구로 초점을 옮긴다.
+ * 나이 기준에서 멈춘 동률(awaiting age_*)은 관리자만 읽는 출생 연도(playerPrivate)로 순서를 제안한다(M1c).
+ * 확정하면 순서만 기록되고 출생 연도는 공개되지 않는다.
  */
 export interface TieDecisionPanelProps {
   ties: UnresolvedTie[];
   nameOf: (id: string) => string;
   groupLabel: (scope: string) => string;
   updateTournament: (data: Record<string, unknown>) => Promise<boolean | void>;
+  /** 나이 기준 제안에 쓰는 대회 ID (출생 연도는 관리자만 읽는다) */
+  tournamentId?: string;
 }
 
-export default function TieDecisionPanel({ ties, nameOf, groupLabel, updateTournament }: TieDecisionPanelProps) {
+export default function TieDecisionPanel({ ties, nameOf, groupLabel, updateTournament, tournamentId }: TieDecisionPanelProps) {
   const { t } = useTranslation();
+  const needsAge = ties.some(tie => !!tie.awaiting && AGE_CRITERIA.includes(tie.awaiting));
+  const { birthYears } = usePlayerBirthYears(tournamentId ?? null, needsAge);
   const [orders, setOrders] = useState<Record<string, string[]>>({});
   const [announcement, setAnnouncement] = useState('');
   const [saving, setSaving] = useState<string | null>(null);
@@ -72,7 +79,7 @@ export default function TieDecisionPanel({ ties, nameOf, groupLabel, updateTourn
           setSaving(key);
           try {
             const ok = await updateTournament({
-              [`rules/tiebreakDecisions/${key}`]: { ids: order, scope: tie.scope, decidedAt: Date.now(), decidedBy: 'admin' },
+              [`rules/tiebreakDecisions/${key}`]: { ids: order, scope: tie.scope, decidedAt: Date.now(), decidedBy: 'admin', ...(ageCriterion ? { note: ageCriterion } : {}) },
             });
             if (ok === false) {
               showError(t('common.write.tournamentConflict'));
@@ -87,11 +94,37 @@ export default function TieDecisionPanel({ ties, nameOf, groupLabel, updateTourn
             setSaving(null);
           }
         };
+        const ageCriterion = tie.awaiting && AGE_CRITERIA.includes(tie.awaiting) ? tie.awaiting : null;
+        const age = ageCriterion ? ageOrderSuggestion(tie.ids, ageCriterion, id => birthYears[id]) : null;
+        const sortByAge = () => {
+          if (!age) return;
+          setOrders(prev => ({ ...prev, [key]: age.order }));
+          setAnnouncement(t('common.competitionRules.tie.ageSorted', { order: age.order.map(nameOf).join(', ') }));
+        };
         return (
           <div key={key} className="bg-gray-800 rounded-lg p-3 space-y-2">
             <p className="text-sm text-gray-300">
               {t('common.competitionRules.tie.explain', { group, from: tie.fromRank, to: tie.toRank })}
             </p>
+            {tie.awaiting === 'admin_decision' && (
+              <p className="text-sm text-cyan-200">{t('common.competitionRules.tie.awaitingAdmin')}</p>
+            )}
+            {age && (
+              <div className="space-y-1">
+                <p className="text-sm text-cyan-200">{t(`common.competitionRules.tie.awaitingAge.${ageCriterion}`)}</p>
+                {age.missing.length > 0 && (
+                  <p className="text-sm text-yellow-200">{t('common.competitionRules.tie.ageMissing', { names: age.missing.map(nameOf).join(', ') })}</p>
+                )}
+                {!age.complete && age.missing.length === 0 && (
+                  <p className="text-sm text-yellow-200">{t('common.competitionRules.tie.ageSameYear')}</p>
+                )}
+                {age.missing.length < tie.ids.length && (
+                  <button type="button" className="btn btn-secondary text-sm" onClick={sortByAge}>
+                    {t('common.competitionRules.tie.ageSort')}
+                  </button>
+                )}
+              </div>
+            )}
             <ol className="space-y-1" aria-label={group}>
               {order.map((id, idx) => (
                 <li key={id} className="flex items-center gap-2">

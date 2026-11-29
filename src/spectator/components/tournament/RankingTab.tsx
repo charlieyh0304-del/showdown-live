@@ -270,8 +270,10 @@ function TournamentResultsSummary({
     isFinished: boolean;
   } => {
     const isTeam = tournamentType === 'team' || tournamentType === 'randomTeamLeague';
-    const completedMatches = matches.filter(m => m.status === 'completed');
-    const totalMatches = matches.length;
+    // 무효 경기(불참 remove 정책)는 경기 수·통계에서 뺀다
+    const realMatches = matches.filter(m => m.voided !== true);
+    const completedMatches = realMatches.filter(m => m.status === 'completed');
+    const totalMatches = realMatches.length;
     const completedCount = completedMatches.length;
     const isFinished = totalMatches > 0 && completedCount === totalMatches;
 

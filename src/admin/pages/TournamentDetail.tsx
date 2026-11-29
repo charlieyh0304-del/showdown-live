@@ -465,6 +465,7 @@ export default function TournamentDetail() {
             isTeamType={isTeamType}
             setMatchesBulk={setMatchesBulk}
             updateTournament={updateTournament}
+            updateMatchesBulk={updateMatchesBulk}
           />
         )}
         {activeTab === 'schedule' && (

@@ -2,7 +2,7 @@ import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { usesFlow } from '@shared/rules/progression';
 import type { MatchesBulkOptions } from '@shared/utils/dataWrites';
-import type { Match, Player, Team, Tournament } from '@shared/types';
+import type { Match, MatchUpdate, Player, Team, Tournament } from '@shared/types';
 import StageFlowEditor from './flow/StageFlowEditor';
 import StageFlowRunner from './flow/StageFlowRunner';
 import FinalPlacesPanel from './flow/FinalPlacesPanel';
@@ -19,9 +19,11 @@ export interface StageFlowTabProps {
   isTeamType: boolean;
   setMatchesBulk: (matches: Omit<Match, 'id'>[], options: MatchesBulkOptions) => Promise<string[] | void>;
   updateTournament: (data: Record<string, unknown>) => Promise<boolean | void>;
+  /** 불참(DNP) 경기 처리 (M1c) */
+  updateMatchesBulk?: (updates: Array<{ matchId: string; data: MatchUpdate }>) => Promise<void>;
 }
 
-export default function StageFlowTab({ tournament, matches, tournamentPlayers, teams, isTeamType, setMatchesBulk, updateTournament }: StageFlowTabProps) {
+export default function StageFlowTab({ tournament, matches, tournamentPlayers, teams, isTeamType, setMatchesBulk, updateTournament, updateMatchesBulk }: StageFlowTabProps) {
   const { t } = useTranslation();
   const participants = useMemo(
     () => (isTeamType ? teams.map(tm => ({ id: tm.id, name: tm.name })) : tournamentPlayers.map(p => ({ id: p.id, name: p.name, ...(p.club ? { affiliation: p.club } : {}) }))),
@@ -43,7 +45,7 @@ export default function StageFlowTab({ tournament, matches, tournamentPlayers, t
           <p className="text-gray-400">{t('admin.stageFlow.run.notActive')}</p>
         )}
         {/* 최종 순위 조정(순위 이동·불참·풀리지 않은 동률 정하기)은 흐름이 없는 기존 대회에도 필요하다 */}
-        <FinalPlacesPanel tournament={tournament} matches={matches} participants={participants} updateTournament={updateTournament} />
+        <FinalPlacesPanel tournament={tournament} matches={matches} participants={participants} updateTournament={updateTournament} updateMatchesBulk={updateMatchesBulk} />
       </section>
     </div>
   );

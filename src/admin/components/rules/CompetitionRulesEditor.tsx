@@ -1,8 +1,12 @@
 import { useMemo, useState, type ReactNode, type Ref } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
+  AGE_CRITERIA,
+  POINTS_PRESET_ORDER,
   RULES_PRESETS,
   RULES_PRESET_ORDER,
+  TIEBREAK_PRESET_ORDER,
+  isMatchScoringTarget,
   matchKindOf,
   toList,
   type TiebreakCriterion,
@@ -11,7 +15,9 @@ import {
 import {
   TOURNAMENT_SCOPE,
   addCriterion,
+  applyPointsPreset,
   applyPreset,
+  applyTiebreakPreset,
   availableCriteria,
   displayValue,
   effectiveRules,
@@ -19,14 +25,17 @@ import {
   fieldUsedAtStage,
   getPath,
   ibsaTimeLimitScopes,
+  matchScoringEntries,
   MAX_TIME_LIMIT_SECONDS,
   moveItem,
   overriddenPaths,
   removeItem,
+  removeMatchScoring,
   resetStagePaths,
   RULE_FIELD_PATHS,
   setFieldValue,
   setFieldValues,
+  setMatchScoring,
   type RuleIssue,
   type RulesDraft,
 } from './rulesEditorModel';
@@ -86,6 +95,11 @@ export default function CompetitionRulesEditor({
     return typeof p === 'string' && RULES_PRESETS[p] ? p : 'ibsa';
   });
   const [addChoice, setAddChoice] = useState<string>('');
+  const [pointsPresetChoice, setPointsPresetChoice] = useState<string>(POINTS_PRESET_ORDER[0]);
+  const [tbPresetChoice, setTbPresetChoice] = useState<string>(TIEBREAK_PRESET_ORDER[0]);
+  const [matchTargetChoice, setMatchTargetChoice] = useState<string>('final');
+  const [matchKeyText, setMatchKeyText] = useState('');
+  const [matchBestOf, setMatchBestOf] = useState<number>(5);
 
   // 사라진 스테이지를 고르고 있으면 대회 전체로
   const activeScope = scope === TOURNAMENT_SCOPE || stageOptions.some(s => s.id === scope) ? scope : TOURNAMENT_SCOPE;
@@ -123,6 +137,9 @@ export default function CompetitionRulesEditor({
   const allIssues = showIssues ? [...issues, ...extraIssues] : [];
 
   const criterionName = (c: string) => t(`admin.rulesEditor.tiebreak.criteria.${c}`);
+  const matchTargetName = (target: string) => (target.startsWith('key:')
+    ? t('admin.rulesEditor.matchScoring.keyTarget', { key: target.slice(4) })
+    : target.startsWith('id:') ? t('admin.rulesEditor.matchScoring.idTarget', { id: target.slice(3) }) : t(`admin.rulesEditor.matchScoring.targets.${target}`));
   const roundName = (n: number) => t(`admin.rulesEditor.rounds.r${n}`);
   const bestOfLabel = (max: number) => t('admin.rulesEditor.scoring.bestOfOption', { max, win: (max + 1) / 2 });
 
@@ -144,6 +161,14 @@ export default function CompetitionRulesEditor({
       return t('admin.rulesEditor.team.compositionValue', { vi: c.visuallyImpaired, sighted: c.sighted });
     }
     if (path === 'teamComposition.delegationMax' && v === 0) return t('admin.rulesEditor.team.noLimit');
+    if (path === 'matchScoring') {
+      const entries = Object.entries((v ?? {}) as Record<string, { individual?: { setsToWin?: number }; team?: { setsToWin?: number } }>);
+      if (entries.length === 0) return t('admin.rulesEditor.valueNone');
+      return entries.map(([target, r]) => {
+        const win = r[kind]?.setsToWin;
+        return win ? `${matchTargetName(target)} ${bestOfLabel(win * 2 - 1)}` : matchTargetName(target);
+      }).join(t('admin.rulesEditor.listJoiner'));
+    }
     if (path === 'roundScoring') {
       const r = v as { fromRound: number; individual?: { setsToWin?: number }; team?: { setsToWin?: number } };
       const win = r[kind]?.setsToWin;
@@ -156,7 +181,10 @@ export default function CompetitionRulesEditor({
       'finalRanking.fifthToEighth': { joint: 'finalRanking.joint', qualifying_record: 'finalRanking.qualifyingRecord' },
       'finalRanking.lowerPlaces': { joint: 'finalRanking.joint', qualifying_record: 'finalRanking.qualifyingRecord' },
       'finalRanking.outOfRange': { unranked: 'finalRanking.outOfRangeUnranked', joint_round: 'finalRanking.outOfRangeJoint', record: 'finalRanking.outOfRangeRecord' },
-      'retirement.mode': { keep_played: 'walkover.retirementKeep', as_walkover: 'walkover.retirementVoid', as_recorded: 'walkover.retirementRecorded' },
+      'retirement.mode': { keep_played: 'walkover.retirementKeep', keep_sets: 'walkover.retirementKeepSets', as_walkover: 'walkover.retirementVoid', as_recorded: 'walkover.retirementRecorded' },
+      'dnp.groupPolicy': { forfeit: 'walkover.dnpForfeit', remove: 'walkover.dnpRemove' },
+      'standingsPoints.system': { match: 'standings.systemMatch', by_sets: 'standings.systemBySets', per_set: 'standings.systemPerSet' },
+      [`${sp}.timeExpiryMode`]: { match_leader: 'timeLimit.expiry.match_leader', finish_set: 'timeLimit.expiry.finish_set', completed_sets: 'timeLimit.expiry.completed_sets', set_then_golden: 'timeLimit.expiry.set_then_golden' },
       'teamComposition.substitutionReasons': { technical_medical: 'team.reasonsTechMedical', any: 'team.reasonsAny' },
       'teamComposition.noSubstituteInjury': { retirement: 'team.injuryRetirement', manual: 'team.injuryManual' },
       [`${sp}.timeLimitUnit`]: { per_set: 'timeLimit.perSet', per_match: 'timeLimit.perMatch' },
@@ -582,6 +610,111 @@ export default function CompetitionRulesEditor({
             </div>
           )}
         </div>
+
+        {/* 경기별 점수 규칙 ("이 경기만 다르게", M1c) */}
+        {shown('matchScoring') && (() => {
+          const entries = matchScoringEntries(tournament, draft, activeScope);
+          const mid = id('matchScoring');
+          const target = matchTargetChoice === 'key' ? `key:${matchKeyText.trim()}` : matchTargetChoice;
+          const targetOk = matchTargetChoice !== 'key' || (matchKeyText.trim() !== '' && isMatchScoringTarget(target));
+          const issue = issueFor('matchScoring');
+          return (
+            <div className="border-t border-gray-700 pt-4 space-y-3" role="group" aria-labelledby={`${mid}-title`} aria-describedby={`${mid}-help`}>
+              <h3 id={`${mid}-title`} className="font-semibold">{t('admin.rulesEditor.matchScoring.title')}</h3>
+              <p id={`${mid}-help`} className="text-gray-400 text-sm">{t('admin.rulesEditor.matchScoring.help')}</p>
+              {entries.length === 0 ? (
+                <p id={mid} tabIndex={-1} className="text-gray-400 text-sm">{t('admin.rulesEditor.matchScoring.none')}</p>
+              ) : (
+                <ul id={mid} tabIndex={-1} className="space-y-2 focus:outline-none" aria-label={t('admin.rulesEditor.matchScoring.listLabel')}>
+                  {entries.map(({ target: tg, rule }) => {
+                    const name = matchTargetName(tg);
+                    const win = rule[kind]?.setsToWin ?? scoring.setsToWin;
+                    const sid = `${mid}-${tg.replace(/[^A-Za-z0-9_-]/g, '_')}`;
+                    return (
+                      <li key={tg} className="flex flex-wrap items-end gap-2 bg-gray-800 rounded px-3 py-2">
+                        <div>
+                          <label htmlFor={sid} className="block text-sm font-semibold mb-1">{t('admin.rulesEditor.matchScoring.bestOfFor', { name })}</label>
+                          <select
+                            id={sid}
+                            className="input"
+                            value={win * 2 - 1}
+                            onChange={e => {
+                              const max = Number(e.target.value);
+                              onChange(setMatchScoring(tournament, draft, activeScope, tg, kind, { setsToWin: Math.ceil(max / 2), maxSets: max }));
+                              setAnnouncement(t('admin.rulesEditor.matchScoring.changed', { name, value: bestOfLabel(max) }));
+                            }}
+                          >
+                            {BEST_OF.map(n => <option key={n} value={n}>{bestOfLabel(n)}</option>)}
+                          </select>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn bg-red-800 text-white text-sm px-3 py-2"
+                          onClick={() => {
+                            onChange(removeMatchScoring(tournament, draft, activeScope, tg));
+                            setAnnouncement(t('admin.rulesEditor.matchScoring.removed', { name }));
+                            setPendingFocus(`${mid}-add-target`);
+                          }}
+                        >
+                          {t('admin.rulesEditor.matchScoring.remove', { name })}
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+              <div className="flex flex-wrap items-end gap-2">
+                <div>
+                  <label htmlFor={`${mid}-add-target`} className="block text-sm font-semibold mb-1">{t('admin.rulesEditor.matchScoring.targetLabel')}</label>
+                  <select id={`${mid}-add-target`} className="input" value={matchTargetChoice} onChange={e => setMatchTargetChoice(e.target.value)}>
+                    <option value="final">{t('admin.rulesEditor.matchScoring.targets.final')}</option>
+                    <option value="third_place">{t('admin.rulesEditor.matchScoring.targets.third_place')}</option>
+                    <option value="key">{t('admin.rulesEditor.matchScoring.targets.key')}</option>
+                  </select>
+                </div>
+                {matchTargetChoice === 'key' && (
+                  <div>
+                    <label htmlFor={`${mid}-add-key`} className="block text-sm font-semibold mb-1">{t('admin.rulesEditor.matchScoring.keyLabel')}</label>
+                    <input
+                      id={`${mid}-add-key`}
+                      type="text"
+                      className="input w-36"
+                      value={matchKeyText}
+                      placeholder="R2-M1"
+                      spellCheck={false}
+                      autoCapitalize="characters"
+                      onChange={e => setMatchKeyText(e.target.value)}
+                      aria-describedby={`${mid}-add-key-help`}
+                      aria-invalid={matchKeyText.trim() !== '' && !targetOk ? true : undefined}
+                    />
+                    <p id={`${mid}-add-key-help`} className="text-gray-400 text-xs mt-1">{t('admin.rulesEditor.matchScoring.keyHelp')}</p>
+                  </div>
+                )}
+                <div>
+                  <label htmlFor={`${mid}-add-bestof`} className="block text-sm font-semibold mb-1">{t('admin.rulesEditor.scoring.bestOf')}</label>
+                  <select id={`${mid}-add-bestof`} className="input" value={matchBestOf} onChange={e => setMatchBestOf(Number(e.target.value))}>
+                    {BEST_OF.map(n => <option key={n} value={n}>{bestOfLabel(n)}</option>)}
+                  </select>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={!targetOk}
+                  onClick={() => {
+                    if (!targetOk) return;
+                    onChange(setMatchScoring(tournament, draft, activeScope, target, kind, { setsToWin: Math.ceil(matchBestOf / 2), maxSets: matchBestOf }));
+                    setAnnouncement(t('admin.rulesEditor.matchScoring.added', { name: matchTargetName(target), value: bestOfLabel(matchBestOf) }));
+                    setMatchKeyText('');
+                  }}
+                >
+                  {t('admin.rulesEditor.matchScoring.add')}
+                </button>
+              </div>
+              {renderError({ issue, forId: mid })}
+              {renderOverride({ paths: ['matchScoring'], focusId: mid })}
+            </div>
+          );
+        })()}
       </fieldset>
 
       {/* 시간 제한·골든골 (M0f) */}
@@ -639,6 +772,14 @@ export default function CompetitionRulesEditor({
           ],
           onSelect: v => set(`${sp}.timeLimitUnit`, v),
         })}
+        {timeLimitOn && (scoring.timeLimitUnit ?? 'per_match') === 'per_match' && renderRadios({
+          path: `${sp}.timeExpiryMode`,
+          legend: t('admin.rulesEditor.timeLimit.expiryLegend'),
+          help: t('admin.rulesEditor.timeLimit.expiryHelp'),
+          current: scoring.timeExpiryMode ?? 'match_leader',
+          options: (['match_leader', 'finish_set', 'completed_sets', 'set_then_golden'] as const).map(m => ({ value: m, label: t(`admin.rulesEditor.timeLimit.expiry.${m}`) })),
+          onSelect: v => set(`${sp}.timeExpiryMode`, v),
+        })}
         {timeLimitOn && renderRadios({
           path: `${sp}.goldenGoalMode`,
           legend: t('admin.rulesEditor.timeLimit.goldenLegend'),
@@ -658,17 +799,65 @@ export default function CompetitionRulesEditor({
       </fieldset>
 
       {/* 승점 */}
-      {shown('standingsPoints.win', 'standingsPoints.draw', 'standingsPoints.loss', 'standingsPoints.walkoverWin', 'standingsPoints.forfeitLoss') && (
-      <fieldset className="card space-y-4" aria-describedby={`${idPrefix}-standings-help`}>
-        <legend className="text-xl font-bold">{t('admin.rulesEditor.standings.legend')}</legend>
-        <p id={`${idPrefix}-standings-help`} className="text-gray-400 text-sm">{t('admin.rulesEditor.standings.help')}</p>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          {(['win', 'draw', 'loss', 'walkoverWin', 'forfeitLoss'] as const).map(k => (
-            shown(`standingsPoints.${k}`) && <div key={k}>{renderNumber({ path: `standingsPoints.${k}`, label: t(`admin.rulesEditor.standings.${k}`), min: -99, max: 99, step: 0.5 })}</div>
-          ))}
-        </div>
-      </fieldset>
-      )}
+      {shown('standingsPoints.system', 'standingsPoints.win', 'standingsPoints.draw', 'standingsPoints.loss', 'standingsPoints.walkoverWin', 'standingsPoints.forfeitLoss') && (() => {
+        const system = eff.standingsPoints.system;
+        const labelOf = (k: string) => {
+          if (system === 'by_sets' && k === 'win') return t('admin.rulesEditor.standings.winClean');
+          if (system === 'by_sets' && k === 'loss') return t('admin.rulesEditor.standings.lossClean');
+          if (system === 'per_set' && k === 'win') return t('admin.rulesEditor.standings.winBonus');
+          if (system === 'per_set' && k === 'loss') return t('admin.rulesEditor.standings.lossBonus');
+          return t(`admin.rulesEditor.standings.${k}`);
+        };
+        const keys = system === 'by_sets'
+          ? ['win', 'winDecider', 'lossDecider', 'loss', 'draw']
+          : system === 'per_set' ? ['perSet', 'win', 'loss', 'draw'] : ['win', 'draw', 'loss'];
+        return (
+          <fieldset className="card space-y-4" aria-describedby={`${idPrefix}-standings-help`}>
+            <legend className="text-xl font-bold">{t('admin.rulesEditor.standings.legend')}</legend>
+            <p id={`${idPrefix}-standings-help`} className="text-gray-400 text-sm">{t('admin.rulesEditor.standings.help')}</p>
+            <div className="flex flex-wrap items-end gap-2">
+              <div>
+                <label htmlFor={`${idPrefix}-points-preset`} className="block text-sm font-semibold mb-1">{t('admin.rulesEditor.standings.presetLabel')}</label>
+                <select id={`${idPrefix}-points-preset`} className="input" value={pointsPresetChoice} onChange={e => setPointsPresetChoice(e.target.value)}>
+                  {POINTS_PRESET_ORDER.map(pid => <option key={pid} value={pid}>{t(`admin.rulesEditor.standings.presets.${pid}`)}</option>)}
+                </select>
+              </div>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => {
+                  onChange(applyPointsPreset(draft, activeScope, pointsPresetChoice));
+                  setAnnouncement(t('admin.rulesEditor.standings.presetApplied', { name: t(`admin.rulesEditor.standings.presets.${pointsPresetChoice}`) }));
+                }}
+              >
+                {t('admin.rulesEditor.standings.presetApply')}
+              </button>
+            </div>
+            {renderRadios({
+              path: 'standingsPoints.system',
+              legend: t('admin.rulesEditor.standings.systemLegend'),
+              help: t('admin.rulesEditor.standings.systemHelp'),
+              current: system,
+              options: [
+                { value: 'match', label: t('admin.rulesEditor.standings.systemMatch') },
+                { value: 'by_sets', label: t('admin.rulesEditor.standings.systemBySets') },
+                { value: 'per_set', label: t('admin.rulesEditor.standings.systemPerSet') },
+              ],
+              onSelect: v => set('standingsPoints.system', v),
+            })}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              {keys.map(k => (
+                shown(`standingsPoints.${k}`) && <div key={k}>{renderNumber({ path: `standingsPoints.${k}`, label: labelOf(k), min: -99, max: 99, step: 0.5 })}</div>
+              ))}
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 border-t border-gray-700 pt-4">
+              {(['walkoverWin', 'forfeitLoss', 'doubleForfeit'] as const).map(k => (
+                shown(`standingsPoints.${k}`) && <div key={k}>{renderNumber({ path: `standingsPoints.${k}`, label: t(`admin.rulesEditor.standings.${k}`), help: k === 'forfeitLoss' ? t('admin.rulesEditor.standings.forfeitLossHelp') : undefined, min: -99, max: 99, step: 0.5 })}</div>
+              ))}
+            </div>
+          </fieldset>
+        );
+      })()}
 
       {/* 부전승·기권 */}
       <fieldset className="card space-y-4" aria-describedby={`${idPrefix}-walkover-help`}>
@@ -702,11 +891,16 @@ export default function CompetitionRulesEditor({
         {renderCheck({ path: "walkover.countInStandings", label: t('admin.rulesEditor.walkover.countInStandings') })}
         {renderCheck({ path: "walkover.countInPlayerStats", label: t('admin.rulesEditor.walkover.countInPlayerStats') })}
         {renderCheck({ path: "walkover.byeCountsAsWalkover", label: t('admin.rulesEditor.walkover.byeCountsAsWalkover') })}
-        {renderRadios({ path: "retirement.mode", legend: t('admin.rulesEditor.walkover.retirementLegend'), current: eff.retirement.mode, options: [
+        {renderRadios({ path: "retirement.mode", legend: t('admin.rulesEditor.walkover.retirementLegend'), help: t('admin.rulesEditor.walkover.retirementHelp'), current: eff.retirement.mode, options: [
             { value: 'keep_played', label: t('admin.rulesEditor.walkover.retirementKeep') },
+            { value: 'keep_sets', label: t('admin.rulesEditor.walkover.retirementKeepSets') },
             { value: 'as_walkover', label: t('admin.rulesEditor.walkover.retirementVoid') },
             { value: 'as_recorded', label: t('admin.rulesEditor.walkover.retirementRecorded') },
           ], onSelect: v => set('retirement.mode', v) })}
+        {renderRadios({ path: 'dnp.groupPolicy', legend: t('admin.rulesEditor.walkover.dnpLegend'), help: t('admin.rulesEditor.walkover.dnpHelp'), current: eff.dnp.groupPolicy, options: [
+            { value: 'forfeit', label: t('admin.rulesEditor.walkover.dnpForfeit') },
+            { value: 'remove', label: t('admin.rulesEditor.walkover.dnpRemove') },
+          ], onSelect: v => set('dnp.groupPolicy', v) })}
       </fieldset>
 
       {/* 동률 기준 */}
@@ -715,6 +909,29 @@ export default function CompetitionRulesEditor({
         <legend className="text-xl font-bold">{t('admin.rulesEditor.tiebreak.legend')}</legend>
         <p id={`${idPrefix}-tiebreak-help`} className="text-gray-400 text-sm">{t('admin.rulesEditor.tiebreak.help')}</p>
         <p id={`${idPrefix}-tiebreak-preview`} className="text-cyan-200 bg-gray-800 rounded p-3">{preview}</p>
+        <div className="flex flex-wrap items-end gap-2">
+          <div>
+            <label htmlFor={`${idPrefix}-tb-preset`} className="block text-sm font-semibold mb-1">{t('admin.rulesEditor.tiebreak.presetLabel')}</label>
+            <select id={`${idPrefix}-tb-preset`} className="input" value={tbPresetChoice} onChange={e => setTbPresetChoice(e.target.value)} aria-describedby={`${idPrefix}-tb-preset-help`}>
+              {TIEBREAK_PRESET_ORDER.map(pid => <option key={pid} value={pid}>{t(`admin.rulesEditor.tiebreak.presets.${pid}`)}</option>)}
+            </select>
+          </div>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={() => {
+              onChange(applyTiebreakPreset(draft, activeScope, tbPresetChoice));
+              setAnnouncement(t('admin.rulesEditor.tiebreak.presetApplied', { name: t(`admin.rulesEditor.tiebreak.presets.${tbPresetChoice}`) }));
+              setPendingFocus(id('tiebreak.criteria'));
+            }}
+          >
+            {t('admin.rulesEditor.tiebreak.presetApply')}
+          </button>
+          <p id={`${idPrefix}-tb-preset-help`} className="text-gray-400 text-sm w-full">{t('admin.rulesEditor.tiebreak.presetHelp')}</p>
+        </div>
+        {criteria.some(c => AGE_CRITERIA.includes(c)) && (
+          <p className="text-yellow-200 text-sm bg-yellow-900/30 rounded p-2">{t('admin.rulesEditor.tiebreak.ageNote')}</p>
+        )}
         {criteria.length === 0 ? (
           <p id={id('tiebreak.criteria')} tabIndex={-1} className="text-red-400">{t('admin.rulesEditor.tiebreak.none')}</p>
         ) : (

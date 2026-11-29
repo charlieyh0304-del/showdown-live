@@ -113,7 +113,7 @@ export default function StageFlowRunner({ tournament, matches, participants, tea
   return (
     <div className="space-y-4">
       <p className="sr-only" role="status" aria-live="polite" aria-atomic="true">{announcement}</p>
-      <TieDecisionPanel ties={ties} nameOf={id => names.get(id) || id} groupLabel={groupLabel} updateTournament={updateTournament} />
+      <TieDecisionPanel ties={ties} nameOf={id => names.get(id) || id} groupLabel={groupLabel} updateTournament={updateTournament} tournamentId={tournament.id} />
       {flowStages.map(stage => {
         const res = resolutions.get(stage.id)!;
         const pending = res.destinations.filter(d => !generated[stage.id]?.[d.key] && !destinationHasMatches(stage, d.key, matches));

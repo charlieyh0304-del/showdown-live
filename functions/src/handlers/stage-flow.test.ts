@@ -86,6 +86,40 @@ describe("set_final_place handler (M1b)", () => {
     expect(r.unranked).toEqual([{ name: "A3", reason: "dnp" }]);
     expect(audits()[0]).toMatchObject({ kind: "dnp_set", participantId: "a3" });
   });
+  it("DNP (forfeit policy) records the player's pending group matches as forfeits; clearing reverts them", async () => {
+    const pending = (a: string, b: string): Data => ({ type: "individual", status: "pending", player1Id: a, player2Id: b, player1Name: a.toUpperCase(), player2Name: b.toUpperCase(), groupId: "gA", stageId: "q", sets: [{ player1Score: 0, player2Score: 0 }] });
+    seed({}, { ...legacyMatches(), q2: pending("a1", "a3"), q3: pending("a2", "a3") });
+    const r = JSON.parse(await setFinalPlace({ tournamentId: "t", participantId: "a3", dnp: true }));
+    expect(r.dnpMatchesUpdated).toBe(2);
+    const q2 = fake.getAt("matches/t/q2") as Data;
+    expect(q2).toMatchObject({ status: "completed", winnerId: "a1", walkover: true, walkoverReason: "dnp", dnpForfeit: true });
+    expect(q2.doubleForfeit).toBeUndefined(); // null 쓰기 = 필드 삭제
+    expect(q2.sets).toEqual([expect.objectContaining({ player1Score: 11, player2Score: 0 }), expect.objectContaining({ player1Score: 11, player2Score: 0 })]);
+    expect(fake.getAt("matches/t/q3")).toMatchObject({ status: "completed", winnerId: "a2", dnpForfeit: true });
+    expect(typeof (q2.updatedAt)).toBe("number");
+    // 풀면 경기 전으로 되돌리고 결과 필드를 지운다
+    const back = JSON.parse(await setFinalPlace({ tournamentId: "t", participantId: "a3", dnp: false }));
+    expect(back.dnpMatchesUpdated).toBe(2);
+    expect(fake.getAt("tournaments/t/dnp/a3")).toBeUndefined();
+    const q2b = fake.getAt("matches/t/q2") as Data;
+    expect(q2b.status).toBe("pending");
+    for (const k of ["winnerId", "sets", "walkover", "walkoverReason", "dnpForfeit"]) expect(q2b[k]).toBeUndefined();
+    expect(audits().map(a => a.kind)).toEqual(["dnp_set", "dnp_clear"]);
+  });
+  it("DNP (remove policy) voids all the player's group matches, remembering the original status", async () => {
+    const pending: Data = { type: "individual", status: "pending", player1Id: "a2", player2Id: "a3", player1Name: "A2", player2Name: "A3", groupId: "gA", stageId: "q" };
+    seed({ rules: { dnp: { groupPolicy: "remove" } } }, { ...legacyMatches(), q3: pending });
+    const r = JSON.parse(await setFinalPlace({ tournamentId: "t", participantId: "a3", dnp: true }));
+    expect(r.dnpMatchesUpdated).toBe(2);
+    expect(fake.getAt("matches/t/q2")).toMatchObject({ voided: true, voidedReason: "dnp", voidedFromStatus: "completed", status: "completed", winnerId: "a1" });
+    expect(fake.getAt("matches/t/q3")).toMatchObject({ voided: true, voidedFromStatus: "pending", status: "completed" });
+    await setFinalPlace({ tournamentId: "t", participantId: "a3", dnp: false });
+    const q3 = fake.getAt("matches/t/q3") as Data;
+    expect(q3.status).toBe("pending");
+    expect(q3.voided).toBeUndefined();
+    expect(q3.voidedFromStatus).toBeUndefined();
+    expect(fake.getAt("matches/t/q2")).toMatchObject({ status: "completed", winnerId: "a1" });
+  });
 });
 
 describe("draw_groups handler (M1b)", () => {

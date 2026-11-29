@@ -512,6 +512,18 @@ export interface Match {
   retired?: boolean;
   /** 경기 포기 사유 */
   retiredReason?: string;
+  /** 실격(규정 위반·지각 몰수 등, M1c): 부전승으로 집계하고 세트는 목표 점수:0 (shared/rules/walkover buildDisqualificationSets) */
+  disqualified?: boolean;
+  disqualifiedReason?: string;
+  /** 쌍방 불참: 승자 없음, 둘 다 부전패 (승점 standingsPoints.doubleForfeit) */
+  doubleForfeit?: boolean;
+  /** 불참(DNP) 처리로 기록한 부전승/쌍방 불참 (불참을 풀면 되돌린다, shared/rules/dnp.ts) */
+  dnpForfeit?: boolean;
+  /** 무효 경기 (조에서 뺀 불참 선수의 경기): 순위·통계에서 뺀다 */
+  voided?: boolean;
+  voidedReason?: string;
+  /** 무효로 하기 전 상태 (무효를 풀 때 되돌린다) */
+  voidedFromStatus?: string;
   // 진출 링크 (서버·클라이언트 공통 표준): 이 경기의 1/2번 슬롯을 채울 상위 경기 ID.
   // sourceType은 두 슬롯 모두에 적용된다: 'winner'(기본) = 승자, 'loser' = 패자(3/4위전).
   sourceMatch1?: string;

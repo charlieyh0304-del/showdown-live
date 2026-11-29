@@ -5,6 +5,7 @@
  * - timeLimitSeconds: 0/없음 = 시간 제한 없음
  * - timeLimitUnit: per_set(세트마다 새로 잰다) | per_match(경기 전체, 기본)
  * - goldenGoalMode: next_point(다음 1점, 반칙 포함 — IBSA, 기본) | goal_only(실제 골만 승부를 낸다)
+ * - timeExpiryMode(M1c, per_match만): match_leader(기본) | finish_set | completed_sets | set_then_golden (competitionRules.ts 설명)
  *
  * 시계(match.clock, DB에 저장해 새로고침·다른 기기·오프라인 큐에서도 이어진다)
  * - 경기 시간은 "흐른 플레이 시간"(elapsedMs)과 "지금 흐르기 시작한 시각"(runningSince, 서버 시각 기준 ms)으로 저장한다.
@@ -19,6 +20,15 @@
  * - per_match: 진행 중 세트가 끝난다. 그 세트에서 앞선 쪽이 세트를 가져가고(decidedBy 'time_limit', matchTimeUp),
  *   경기 승자는 세트 승수가 많은 쪽, 세트 승수가 같으면 진행 중 세트를 가져간 쪽(= 그 세트 점수가 앞선 쪽).
  *   진행 중 세트가 동점이면: 세트 승수가 많은 쪽이 이기고(그 세트는 동점 그대로 기록), 세트 승수도 같으면 골든골.
+ *   (위는 timeExpiryMode match_leader. 아래는 M1c 모드)
+ * - per_match + finish_set: 결정 세트가 아니면 시계만 멈추고(finishingSet) 그 세트를 끝까지 한다. 세트가 끝나면
+ *   applyFinishedSetTimeUp: 세트 승수가 많은 쪽이 이기고(그 세트에 matchTimeUp), 같으면 다음 세트가 골든골이다.
+ *   결정 세트 중이면 match_leader와 같다(그 시점 점수, 동점이면 골든골).
+ * - per_match + completed_sets: 끝난 세트의 승수가 다르면 앞선 쪽이 이긴다(진행 중 세트는 점수만 남고 세트로 세지 않는다).
+ *   같으면 진행 중 세트를 앞선 쪽이 가져가 이기고, 동점이면 골든골.
+ * - per_match + set_then_golden: 진행 중 세트를 앞선 쪽이 가져간다(동점이면 그 세트 골든골). 그 뒤 세트 승수가 다르면 앞선 쪽이 이기고,
+ *   같으면 다음 세트를 골든골(골든볼)로 한다(goldenNextSet).
+ * - 만료 뒤 다음 세트로 넘어가면 그 세트는 처음부터 골든골이다(clockForNextSet: 동전 던지기부터).
  * - 골든골: 동전 던지기로 서브를 정하고, next_point면 다음 1점(골·반칙·벌점)을 얻은 쪽, goal_only면 다음 골을 넣은 쪽이
  *   세트(per_match면 경기)를 이긴다. goal_only의 반칙 점수는 기록되지만 끝내지 않는다. 기록 점수에는 골든 포인트가 들어간다
  *   (예: 6:6 → 7:6, goal_only 7:7 → 9:7).
@@ -28,11 +38,13 @@
 import {
   isTimeDecidedSet,
   matchWinnerByRules,
+  setWinnerOf,
   setWinsByRules,
   type GoldenGoalMode,
   type ScoringRuleSet,
   type SetDecidedBy,
   type SetResultLike,
+  type TimeExpiryMode,
   type TimeLimitUnit,
 } from './competitionRules';
 
@@ -43,9 +55,19 @@ export interface TimeLimitConfig {
   limitMs: number;
   unit: TimeLimitUnit;
   goldenGoalMode: GoldenGoalMode;
+  /** 경기 전체 시간이 끝났을 때의 처리 (per_set이면 쓰지 않는다: 세트마다 앞선 쪽, 동점이면 골든골) */
+  expiryMode: TimeExpiryMode;
 }
 
-export function timeLimitOf(rules: Pick<ScoringRuleSet, 'timeLimitSeconds' | 'timeLimitUnit' | 'goldenGoalMode'> | null | undefined): TimeLimitConfig {
+const EXPIRY_MODES: readonly TimeExpiryMode[] = ['match_leader', 'finish_set', 'completed_sets', 'set_then_golden'];
+
+/** 규칙의 시간 만료 처리 (없거나 잘못된 값이면 match_leader) */
+export function timeExpiryModeOf(rules: Pick<ScoringRuleSet, 'timeExpiryMode'> | null | undefined): TimeExpiryMode {
+  const m = rules?.timeExpiryMode;
+  return m && EXPIRY_MODES.includes(m) ? m : 'match_leader';
+}
+
+export function timeLimitOf(rules: Pick<ScoringRuleSet, 'timeLimitSeconds' | 'timeLimitUnit' | 'goldenGoalMode' | 'timeExpiryMode'> | null | undefined): TimeLimitConfig {
   const sec = rules && typeof rules.timeLimitSeconds === 'number' && Number.isFinite(rules.timeLimitSeconds) && rules.timeLimitSeconds > 0
     ? rules.timeLimitSeconds : 0;
   return {
@@ -53,6 +75,7 @@ export function timeLimitOf(rules: Pick<ScoringRuleSet, 'timeLimitSeconds' | 'ti
     limitMs: sec * 1000,
     unit: rules?.timeLimitUnit === 'per_set' ? 'per_set' : 'per_match',
     goldenGoalMode: rules?.goldenGoalMode === 'goal_only' ? 'goal_only' : 'next_point',
+    expiryMode: timeExpiryModeOf(rules),
   };
 }
 
@@ -94,6 +117,10 @@ export interface MatchClock {
   expired?: boolean;
   /** 시간 만료 후 동점 → 골든골 단계 */
   goldenGoal?: GoldenGoalPhase | null;
+  /** 시간이 끝났지만 진행 중 세트는 끝까지 한다 (finish_set). 이 동안에는 점수를 넣을 수 있다. */
+  finishingSet?: boolean;
+  /** 이 골든골 세트는 끝까지 한 세트(finish_set) 다음 세트다 (세트 전환을 되돌리면 finishingSet으로 돌아간다) */
+  goldenFromFinish?: boolean;
   /** 정지 기록 (최근 것이 끝) */
   pauses?: ClockPauseLog[];
   /** per_set: 바로 앞 세트가 끝날 때까지 흐른 시간(ms). 세트 전환을 되돌리면 이 값으로 앞 세트 시계를 되살린다. */
@@ -124,6 +151,8 @@ export function clockFrom(v: unknown): MatchClock | null {
   if (typeof o.autoPause === 'string') out.autoPause = o.autoPause as ClockPauseReason;
   if (o.expired === true) out.expired = true;
   if (o.goldenGoal === 'coin_toss' || o.goldenGoal === 'playing') out.goldenGoal = o.goldenGoal;
+  if (o.finishingSet === true) out.finishingSet = true;
+  if (o.goldenFromFinish === true) out.goldenFromFinish = true;
   const pauses = pausesRaw.filter((p): p is ClockPauseLog => !!p && typeof p === 'object' && typeof (p as ClockPauseLog).reason === 'string');
   if (pauses.length > 0) out.pauses = pauses;
   const prevSet = num(o.prevSetElapsedMs);
@@ -245,15 +274,25 @@ export function resumeClockManually(c: MatchClock, ctx: ClockContext, now: numbe
   return reconcileClock(next, ctx, now) ?? next;
 }
 
-/** 시간 만료 시 시계 (제한까지 흐른 것으로 고정). tie면 골든골 동전 던지기 단계로. */
-export function expireClock(c: MatchClock, now: number, goldenGoal: boolean): MatchClock {
+/**
+ * 시간 만료 시 시계 (제한까지 흐른 것으로 고정). tie면 골든골 동전 던지기 단계로.
+ * finishingSet이면 진행 중 세트를 끝까지 하는 상태로 (finish_set).
+ */
+export function expireClock(c: MatchClock, now: number, goldenGoal: boolean, finishingSet = false): MatchClock {
   const frozen = freeze(c, now);
   const next: MatchClock = { ...frozen, elapsedMs: c.limitMs, expired: true };
   delete next.autoPause;
   delete next.manualPause;
   if (goldenGoal) next.goldenGoal = 'coin_toss';
   else delete next.goldenGoal;
+  if (finishingSet) next.finishingSet = true;
+  else delete next.finishingSet;
   return next;
+}
+
+/** 시간이 끝나 점수를 더 넣을 수 없는가 (골든골 중이거나 세트를 끝까지 하는 중이면 넣을 수 있다) */
+export function isScoringBlockedByClock(c: MatchClock | null | undefined): boolean {
+  return !!c && !!c.expired && !c.goldenGoal && !c.finishingSet;
 }
 
 /** 골든골 동전 던지기를 마쳤다 → 골든 포인트 진행 */
@@ -272,6 +311,14 @@ export function clockForNextSet(c: MatchClock, nextSetIndex: number, now: number
     return { setIndex: nextSetIndex, limitMs: c.limitMs, unit: c.unit, elapsedMs: 0, started: true, autoPause: 'set_break', prevSetElapsedMs };
   }
   const frozen = freeze(c, now);
+  // 경기 시간이 이미 끝났는데 다음 세트가 있다(finish_set·set_then_golden에서 세트 승수가 같음) → 그 세트는 처음부터 골든골
+  if (frozen.expired) {
+    const next: MatchClock = { ...frozen, setIndex: nextSetIndex, goldenGoal: 'coin_toss' };
+    if (frozen.finishingSet) next.goldenFromFinish = true;
+    delete next.finishingSet;
+    delete next.autoPause;
+    return next;
+  }
   return { ...frozen, setIndex: nextSetIndex };
 }
 
@@ -281,7 +328,16 @@ export function clockForNextSet(c: MatchClock, nextSetIndex: number, now: number
  * - per_match: 같은 시계를 그대로 쓰고 세트 번호만 되돌린다.
  */
 export function clockForUndoneSet(c: MatchClock, prevSetIndex: number): MatchClock {
-  if (c.unit !== 'per_set') return { ...c, setIndex: prevSetIndex };
+  if (c.unit !== 'per_set') {
+    // 끝까지 한 세트 다음 골든골 세트를 되돌리면: 다시 '세트를 끝까지 하는 중'으로
+    if (c.goldenFromFinish) {
+      const back: MatchClock = { ...c, setIndex: prevSetIndex, finishingSet: true };
+      delete back.goldenGoal;
+      delete back.goldenFromFinish;
+      return back;
+    }
+    return { ...c, setIndex: prevSetIndex };
+  }
   const elapsedMs = Math.min(c.limitMs, c.prevSetElapsedMs ?? 0);
   return { setIndex: prevSetIndex, limitMs: c.limitMs, unit: c.unit, elapsedMs, started: true, autoPause: 'set_break' };
 }
@@ -314,10 +370,15 @@ export interface TimedSet extends SetResultLike {
 }
 
 export type TimeExpiryOutcome<S extends TimedSet> =
-  /** 세트가 시간으로 끝났다. sets는 표시를 붙인 세트 목록. matchWinner가 있으면 경기도 끝났다. */
-  | { kind: 'decided'; sets: S[]; setWinner: 1 | 2 | null; matchWinner: 1 | 2 | null }
+  /**
+   * 세트가 시간으로 끝났다. sets는 표시를 붙인 세트 목록. matchWinner가 있으면 경기도 끝났다.
+   * goldenNextSet: 경기가 끝나지 않았고 다음 세트를 골든골로 한다 (set_then_golden 1:1).
+   */
+  | { kind: 'decided'; sets: S[]; setWinner: 1 | 2 | null; matchWinner: 1 | 2 | null; goldenNextSet?: boolean }
   /** 동점: 골든골 (세트에는 아직 표시를 붙이지 않는다) */
-  | { kind: 'golden_goal' };
+  | { kind: 'golden_goal' }
+  /** finish_set: 진행 중 세트를 끝까지 한다 (세트에는 표시를 붙이지 않는다) */
+  | { kind: 'finish_set' };
 
 /**
  * 시간이 끝났을 때 (현재 세트 ci, 0부터).
@@ -337,14 +398,50 @@ export function decideTimeExpiry<S extends TimedSet>(sets: readonly S[], ci: num
     return { kind: 'decided', sets: next, setWinner: leader, matchWinner: matchWinnerByRules(next, rules) };
   }
   // per_match
+  const mode = timeExpiryModeOf(rules);
+  const before = setWinsByRules(sets.filter((_, i) => i !== ci), rules);
+  const need = Math.max(1, rules.setsToWin);
+  const decidingSet = before.player1 === need - 1 && before.player2 === need - 1;
+  if (mode === 'finish_set' && !decidingSet) return { kind: 'finish_set' };
+  if (mode === 'completed_sets' && before.player1 !== before.player2) {
+    // 끝난 세트만 센다: 진행 중 세트는 점수만 남기고 세트로 세지 않는다
+    const next = sets.map((s, i) => (i === ci ? { ...s, matchTimeUp: true } as S : { ...s }));
+    return { kind: 'decided', sets: next, setWinner: null, matchWinner: before.player1 > before.player2 ? 1 : 2 };
+  }
+  if (mode === 'set_then_golden') {
+    if (!leader) return { kind: 'golden_goal' };
+    const after = { player1: before.player1 + (leader === 1 ? 1 : 0), player2: before.player2 + (leader === 2 ? 1 : 0) };
+    if (after.player1 === after.player2) {
+      // 1:1 → 다음 세트를 골든골로 (경기는 아직 끝나지 않았다)
+      return { kind: 'decided', sets: marked({}), setWinner: leader, matchWinner: null, goldenNextSet: true };
+    }
+    const next = marked({ matchTimeUp: true });
+    return { kind: 'decided', sets: next, setWinner: leader, matchWinner: matchWinnerByRules(next, rules) };
+  }
   if (leader) {
     const next = marked({ matchTimeUp: true });
     return { kind: 'decided', sets: next, setWinner: leader, matchWinner: matchWinnerByRules(next, rules) };
   }
-  const before = setWinsByRules(sets.filter((_, i) => i !== ci), rules);
   if (before.player1 === before.player2) return { kind: 'golden_goal' };
   const next = marked({ matchTimeUp: true });
   return { kind: 'decided', sets: next, setWinner: null, matchWinner: matchWinnerByRules(next, rules) };
+}
+
+/**
+ * finish_set: 시간이 끝난 뒤 끝까지 한 세트(ci)가 끝났을 때. 경기가 규칙대로 끝나지 않았으면
+ * 세트 승수가 많은 쪽이 이긴다 → 그 세트에 matchTimeUp을 붙여 돌려준다(matchWinnerByRules가 승자를 낸다).
+ * 세트 승수가 같으면 그대로 돌려준다(다음 세트가 골든골: clockForNextSet).
+ * 시계가 '끝까지 하는 중'이 아니거나 세트가 아직 끝나지 않았으면 그대로 돌려준다.
+ */
+export function applyFinishedSetTimeUp<S extends SetResultLike>(clock: MatchClock | null | undefined, sets: readonly S[], ci: number, rules: ScoringRuleSet): S[] {
+  const out = sets.map(s => ({ ...s }));
+  if (!clock?.expired || !clock.finishingSet || !out[ci]) return out;
+  if (setWinnerOf(out[ci], rules) === null) return out;
+  if (matchWinnerByRules(out, rules) !== null) return out;
+  const wins = setWinsByRules(out, rules);
+  if (wins.player1 === wins.player2) return out;
+  out[ci] = { ...out[ci], matchTimeUp: true };
+  return out;
 }
 
 // ===== 골든골 =====
@@ -368,6 +465,7 @@ export function isGoldenPointDecisive(mode: GoldenGoalMode, input: GoldenPointIn
 /**
  * 골든골 중 점수 하나를 반영한다. 점수는 항상 기록에 들어간다(골든 포인트 포함).
  * 끝내는 점수면 그 세트에 decidedBy 'golden_goal' + decidedWinner(+ per_match면 matchTimeUp)를 붙인다.
+ * 단 set_then_golden은 골든골 뒤 세트 승수가 같으면 matchTimeUp을 붙이지 않는다(경기 계속, 다음 세트 골든볼).
  */
 export function applyGoldenPoint<S extends TimedSet>(
   sets: readonly S[],
@@ -383,8 +481,14 @@ export function applyGoldenPoint<S extends TimedSet>(
   else cs.player2Score += input.points;
   const decisive = isGoldenPointDecisive(cfg.goldenGoalMode, input);
   if (!decisive) return { sets: next, decisive: false, matchWinner: null };
-  const marked = { ...cs, decidedBy: 'golden_goal', decidedWinner: input.scorer, ...(cfg.unit === 'per_match' ? { matchTimeUp: true } : {}) } as S;
-  next[ci] = marked;
+  next[ci] = { ...cs, decidedBy: 'golden_goal', decidedWinner: input.scorer } as S;
+  // set_then_golden: 시간 만료 때 동점이던 세트의 골든골은 그 세트만 정한다. 세트 승수가 같아지면 경기는 계속되고
+  // 다음 세트가 골든볼이다(clockForNextSet). 세트 승수가 갈리면 경기가 끝난다.
+  if (cfg.unit === 'per_match') {
+    const wins = setWinsByRules(next, rules);
+    const continues = timeExpiryModeOf(rules) === 'set_then_golden' && wins.player1 === wins.player2;
+    if (!continues) next[ci] = { ...next[ci], matchTimeUp: true };
+  }
   return { sets: next, decisive: true, matchWinner: matchWinnerByRules(next, rules) };
 }
 

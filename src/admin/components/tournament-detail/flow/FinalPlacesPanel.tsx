@@ -2,8 +2,9 @@ import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { dnpIdsOf, finalRankingFor, placeOverridesOf, type Placement } from '@shared/rules/finalRanking';
 import { unrankedLabel } from '@shared/utils/flowText';
+import { dnpMatchUpdates } from '@shared/rules/dnp';
 import { auditWrite, nowMs } from './flowAudit';
-import type { Match, Tournament } from '@shared/types';
+import type { Match, MatchUpdate, Tournament } from '@shared/types';
 
 /**
  * 최종 순위 조정 (M1b): 결과 뒤 관리자가 순위를 옮기거나(그 자리 사람과 맞바꿈) 불참(DNP: 순위 없음)으로 표시한다.
@@ -14,9 +15,14 @@ export interface FinalPlacesPanelProps {
   matches: Match[];
   participants: Array<{ id: string; name: string }>;
   updateTournament: (data: Record<string, unknown>) => Promise<boolean | void>;
+  /**
+   * 경기 여러 개 쓰기 (M1c): 불참으로 표시하면 그 선수의 남은 경기를 대회 규칙(rules.dnp.groupPolicy)대로
+   * 부전패 또는 조 경기 무효로 기록하고, 풀면 되돌린다. 없으면 순위만 바꾼다.
+   */
+  updateMatchesBulk?: (updates: Array<{ matchId: string; data: MatchUpdate }>) => Promise<void>;
 }
 
-export default function FinalPlacesPanel({ tournament, matches, participants, updateTournament }: FinalPlacesPanelProps) {
+export default function FinalPlacesPanel({ tournament, matches, participants, updateTournament, updateMatchesBulk }: FinalPlacesPanelProps) {
   const { t } = useTranslation();
   const k = 'admin.stageFlow.places';
   const [announcement, setAnnouncement] = useState('');
@@ -36,7 +42,23 @@ export default function FinalPlacesPanel({ tournament, matches, participants, up
     void write({ [`placeOverrides/${p.id}`]: { place, at: nowMs() }, ...auditWrite('place_override', { participantId: p.id, place }) }, t(`${k}.moved`, { name: p.name, place }));
   };
   const reset = (p: { id: string; name: string }) => void write({ [`placeOverrides/${p.id}`]: null, ...auditWrite('place_reset', { participantId: p.id }) }, t(`${k}.reset`, { name: p.name }));
-  const setDnp = (id: string, on: boolean) => void write({ [`dnp/${id}`]: on ? true : null, ...auditWrite(on ? 'dnp_set' : 'dnp_clear', { participantId: id }) }, t(on ? `${k}.dnpSet` : `${k}.dnpCleared`, { name: names.get(id) || id }));
+  const setDnp = async (id: string, on: boolean) => {
+    const name = names.get(id) || id;
+    const ok = await updateTournament({ [`dnp/${id}`]: on ? true : null, ...auditWrite(on ? 'dnp_set' : 'dnp_clear', { participantId: id }) });
+    if (ok === false) { setAnnouncement(t('common.write.tournamentConflict')); return; }
+    // 남은 경기: 부전패(조에 남김, IBSA) 또는 조 경기 무효(조에서 뺌). 불참을 풀면 이 처리로 기록한 경기만 되돌린다.
+    const ups = updateMatchesBulk ? dnpMatchUpdates(tournament, matches, id, on) : [];
+    if (ups.length > 0) {
+      try {
+        await updateMatchesBulk!(ups.map(u => ({ matchId: u.matchId, data: u.data as MatchUpdate })));
+      } catch {
+        setAnnouncement(t(`${k}.dnpMatchesFailed`, { name }));
+        return;
+      }
+    }
+    const base = t(on ? `${k}.dnpSet` : `${k}.dnpCleared`, { name });
+    setAnnouncement(ups.length > 0 ? `${base} ${t(on ? `${k}.dnpMatches` : `${k}.dnpMatchesCleared`, { count: ups.length })}` : base);
+  };
 
   const placeLabel = (p: Placement) => (p.joint ? t('common.competitionRules.jointPlace', { place: p.place }) : t(`${k}.place`, { place: p.place }));
 
@@ -77,7 +99,7 @@ export default function FinalPlacesPanel({ tournament, matches, participants, up
         <ul className="flex flex-wrap gap-3">
           {participants.map(p => (
             <li key={p.id}>
-              <label className="flex items-center gap-1"><input type="checkbox" checked={dnp.has(p.id)} onChange={e => setDnp(p.id, e.target.checked)} />{t(`${k}.dnpOf`, { name: p.name })}</label>
+              <label className="flex items-center gap-1"><input type="checkbox" checked={dnp.has(p.id)} onChange={e => void setDnp(p.id, e.target.checked)} />{t(`${k}.dnpOf`, { name: p.name })}</label>
             </li>
           ))}
         </ul>

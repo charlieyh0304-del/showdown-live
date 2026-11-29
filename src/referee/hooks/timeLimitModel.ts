@@ -6,8 +6,10 @@
 import type { Match, ScoreHistoryEntry, SetScore } from '@shared/types';
 import { matchWinnerByRules, setWinnerOf, type ScoringRuleSet } from '@shared/rules/competitionRules';
 import {
+  applyFinishedSetTimeUp,
   clockFrom,
   clockForNextSet,
+  isScoringBlockedByClock,
   clockForUndoneSet,
   decideTimeExpiry,
   expireClock,
@@ -65,11 +67,13 @@ function metaEntry(match: Pick<Match, 'currentSet' | 'sets' | 'currentServe' | '
 export type TimeExpiryPlan =
   /** 동점 → 골든골 동전 던지기 */
   | { kind: 'golden_goal'; update: Record<string, unknown> }
+  /** finish_set: 시계만 멈추고 진행 중 세트를 끝까지 한다 (점수는 계속 넣는다) */
+  | { kind: 'finish_set'; update: Record<string, unknown> }
   /**
    * 세트(또는 경기)가 시간으로 끝났다. sets는 표시와 승자 ID를 붙인 세트.
    * 이어서 setEndOutcome으로 경기 완료/다음 세트를 정한다.
    */
-  | { kind: 'decided'; sets: SetScore[]; setWinner: 1 | 2 | null; matchWinner: 1 | 2 | null; clock: MatchClock; entry: ScoreHistoryEntry };
+  | { kind: 'decided'; sets: SetScore[]; setWinner: 1 | 2 | null; matchWinner: 1 | 2 | null; clock: MatchClock; entry: ScoreHistoryEntry; goldenNextSet?: boolean };
 
 /** 시간 만료 처리 계획 */
 export function planTimeExpiry(
@@ -96,8 +100,17 @@ export function planTimeExpiry(
       },
     };
   }
+  if (out.kind === 'finish_set') {
+    return {
+      kind: 'finish_set',
+      update: { clock: expireClock(clock, now, false, true), scoreHistory: [entry, ...(match.scoreHistory ?? [])] },
+    };
+  }
   const marked = out.sets.map((s, i) => (i === ci && out.setWinner ? { ...s, winnerId: opts.sideIds[out.setWinner - 1] } : s)) as SetScore[];
-  return { kind: 'decided', sets: marked, setWinner: out.setWinner, matchWinner: out.matchWinner, clock: expireClock(clock, now, false), entry };
+  return {
+    kind: 'decided', sets: marked, setWinner: out.setWinner, matchWinner: out.matchWinner, clock: expireClock(clock, now, false), entry,
+    ...(out.goldenNextSet ? { goldenNextSet: true } : {}),
+  };
 }
 
 /** 골든골 서브 결정 쓰기: 서브를 정하고 골든 포인트 단계로 */
@@ -117,11 +130,28 @@ export function planGoldenCoinToss(
   };
 }
 
-/** 세트가 끝나 다음 세트로 갈 때의 시계 쓰기 (시간 제한이 없으면 빈 객체) */
+/**
+ * 세트가 끝나 다음 세트로 갈 때의 시계 쓰기 (시간 제한이 없으면 빈 객체).
+ * 경기 시간이 이미 끝났으면(finish_set·set_then_golden에서 세트 승수가 같음) 다음 세트는 골든골 동전 던지기부터.
+ */
 export function nextSetClockPatch(rawClock: unknown, nextSetIndex: number, now: number): Record<string, unknown> {
   const clock = clockFrom(rawClock);
   if (!clock) return {};
-  return { clock: clockForNextSet(clock, nextSetIndex, now), goldenGoalActive: null };
+  const next = clockForNextSet(clock, nextSetIndex, now);
+  return { clock: next, goldenGoalActive: next.goldenGoal ? true : null };
+}
+
+/**
+ * finish_set: 시간이 끝난 뒤 끝까지 한 세트가 끝났을 때의 세트 (세트 승수가 앞선 쪽이 이기면 그 세트에 matchTimeUp).
+ * 세트 종료 확인(경기 완료/다음 세트 판정)과 세트 종료 안내 문구가 이 세트로 판정한다. 시계가 그 상태가 아니면 그대로.
+ */
+export function finishedSetSets(rawClock: unknown, sets: readonly SetScore[], ci: number, rules: ScoringRuleSet): SetScore[] {
+  return applyFinishedSetTimeUp(clockFrom(rawClock), sets, ci, rules);
+}
+
+/** 시간이 끝나 점수를 더 넣을 수 없는가 (골든골·세트 끝까지 하는 중은 넣는다) */
+export function scoringBlockedByClock(rawClock: unknown): boolean {
+  return isScoringBlockedByClock(clockFrom(rawClock));
 }
 
 /** 세트 전환을 되돌려 앞 세트로 돌아갈 때의 시계 쓰기 (시간 제한이 없으면 빈 객체) */
@@ -142,7 +172,7 @@ export function pendingTimeExpirySetEnd(
 ): { setIndex: number; set: SetScore; setWinner: 1 | 2 | null; matchWinner: 1 | 2 | null } | null {
   if (!match || match.status !== 'in_progress') return null;
   const clock = clockFrom(match.clock);
-  if (!clock?.expired || clock.goldenGoal) return null;
+  if (!clock?.expired || clock.goldenGoal || clock.finishingSet) return null;
   if (match.scoreHistory?.[0]?.actionType !== 'time_expired') return null;
   const ci = match.currentSet ?? 0;
   const sets = match.sets ?? [];

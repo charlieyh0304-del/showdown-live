@@ -112,7 +112,8 @@ export function useMatchNotifications(
         }
 
         // Match completion notification
-        if (match.status === 'completed' && !notifiedRef.current.has(`result_${matchKey}`)) {
+        // 무효 경기(불참 remove 정책)는 결과가 아니므로 승패 알림을 보내지 않는다
+        if (match.status === 'completed' && match.voided !== true && !notifiedRef.current.has(`result_${matchKey}`)) {
           if (!notifSettings || shouldNotify(notifSettings, info.favId, 'matchComplete')) {
             notifiedRef.current.add(`result_${matchKey}`);
             changed = true;

@@ -14,7 +14,7 @@ import { isRealParticipantId } from './walkover';
 export function rankMatches(matches: ReadonlyArray<MatchLike>, ctx: ResultContext, scope = ''): RankingResult {
   const results = normalizeResults(matches, ctx);
   const rows = aggregateStandings(results, ctx.rules, { participants: participantsOf(matches) });
-  return rankStandings([...rows.values()], results, ctx.rules, scope);
+  return rankStandings([...rows.values()], results, ctx.rules, scope, { birthYearOf: ctx.birthYearOf });
 }
 
 const str = (v: unknown): string => (typeof v === 'string' ? v : '');
@@ -91,7 +91,7 @@ export function selectQualifiers(
     // 차순위끼리 전체 기록으로 비교 (상대 전적은 서로 다른 조라 보통 없음)
     const rowsById = new Map(groups.flatMap(g => g.ranking.ranked.map(r => [r.row.id, r.row] as const)));
     const results = normalizeResults(qualifyingMatches, ctx);
-    const wc = rankStandings(candidates.map(c => rowsById.get(c.id)!), results, rules, 'wildcard');
+    const wc = rankStandings(candidates.map(c => rowsById.get(c.id)!), results, rules, 'wildcard', { birthYearOf: ctx.birthYearOf });
     const take = Math.min(wildcards, candidates.length);
     const tie = tieAtCutoff(wc, take);
     if (tie) blockingTies.push(tie);

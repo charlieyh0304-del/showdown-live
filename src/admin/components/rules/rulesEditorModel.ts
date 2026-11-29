@@ -12,13 +12,17 @@
  */
 import {
   resolveCompetitionRules,
+  isMatchScoringTarget,
   isObject,
   matchKindOf,
   rotationFrom,
   toList,
   DEFAULT_COMPETITION_RULES,
+  POINTS_PRESETS,
   TIEBREAK_CRITERIA,
+  TIEBREAK_PRESETS,
   RULES_PRESETS,
+  type MatchScoringRule,
   type CompetitionRules,
   type CompetitionRulesInput,
   type ScoringRuleSet,
@@ -48,6 +52,7 @@ export const RULE_FIELD_PATHS = [
   'scoring.individual.timeLimitSeconds',
   'scoring.individual.timeLimitUnit',
   'scoring.individual.goldenGoalMode',
+  'scoring.individual.timeExpiryMode',
   'scoring.team.winScore',
   'scoring.team.setsToWin',
   'scoring.team.maxSets',
@@ -59,17 +64,25 @@ export const RULE_FIELD_PATHS = [
   'scoring.team.timeLimitSeconds',
   'scoring.team.timeLimitUnit',
   'scoring.team.goldenGoalMode',
+  'scoring.team.timeExpiryMode',
   'roundScoring',
+  'matchScoring',
+  'standingsPoints.system',
   'standingsPoints.win',
   'standingsPoints.draw',
   'standingsPoints.loss',
+  'standingsPoints.winDecider',
+  'standingsPoints.lossDecider',
+  'standingsPoints.perSet',
   'standingsPoints.walkoverWin',
   'standingsPoints.forfeitLoss',
+  'standingsPoints.doubleForfeit',
   'walkover.setScore',
   'walkover.countInStandings',
   'walkover.countInPlayerStats',
   'walkover.byeCountsAsWalkover',
   'retirement.mode',
+  'dnp.groupPolicy',
   'tiebreak.criteria',
   'tiebreak.headToHeadMode',
   'tiebreak.unresolved',
@@ -99,7 +112,7 @@ export type RuleFieldPath = (typeof RULE_FIELD_PATHS)[number];
 
 /** 대회 전체에서만 정하는 항목 (프리셋) */
 const LAYER_SECTIONS = [
-  'presetId', 'scoring', 'roundScoring', 'standingsPoints', 'walkover', 'retirement',
+  'presetId', 'scoring', 'roundScoring', 'matchScoring', 'standingsPoints', 'walkover', 'retirement', 'dnp',
   'tiebreak', 'finalRanking', 'qualification', 'schedule', 'teamComposition', 'ibsaSanctioned',
 ] as const;
 
@@ -414,6 +427,64 @@ export function addCriterion(list: readonly TiebreakCriterion[], c: TiebreakCrit
   return list.includes(c) ? [...list] : [...list, c];
 }
 
+// ===== 승점·동률 프리셋 (빠른 채우기: 시작점일 뿐, 값은 모두 고칠 수 있다) =====
+
+/** 승점 체계 프리셋을 이 범위의 승점 값으로 적는다 (세트 스코어별 표는 지운다) */
+export function applyPointsPreset(draft: RulesDraft, scope: string, presetId: string): RulesDraft {
+  const p = POINTS_PRESETS[presetId];
+  if (!p) return draft;
+  const values: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(p)) values[`standingsPoints.${k}`] = v;
+  const out = setFieldValues(draft, scope, values);
+  return withLayer(out, scope, deletePath(layerOf(out, scope), 'standingsPoints.bySetScore'));
+}
+
+/** 동률 기준 프리셋(실제 대회 규정)을 이 범위의 기준·재적용 방식(·끝까지 같을 때)으로 적는다 */
+export function applyTiebreakPreset(draft: RulesDraft, scope: string, presetId: string): RulesDraft {
+  const p = TIEBREAK_PRESETS[presetId];
+  if (!p) return draft;
+  return setFieldValues(draft, scope, {
+    'tiebreak.criteria': [...p.criteria],
+    'tiebreak.headToHeadMode': p.restart ? 'recursive' : 'single_pass',
+    ...(p.unresolved ? { 'tiebreak.unresolved': p.unresolved } : {}),
+  });
+}
+
+// ===== 경기별 점수 규칙 ("이 경기만 다르게") =====
+
+export interface MatchScoringEntry {
+  target: string;
+  rule: MatchScoringRule;
+}
+
+/** 이 범위의 유효 경기별 규칙 (결승 → 3/4위 → 경기 키 순) */
+export function matchScoringEntries(t: TournamentLike, draft: RulesDraft, scope: string): MatchScoringEntry[] {
+  const rank = (k: string) => (k === 'final' ? 0 : k === 'third_place' ? 1 : k.startsWith('key:') ? 2 : 3);
+  return Object.entries(effectiveRules(t, draft, scope).matchScoring)
+    .map(([target, rule]) => ({ target, rule }))
+    .sort((a, b) => rank(a.target) - rank(b.target) || (a.target < b.target ? -1 : 1));
+}
+
+/** 경기별 규칙 하나를 정한다 (세트 수: best of N). 다른 종류(개인/단체)의 값은 그대로 둔다. */
+export function setMatchScoring(t: TournamentLike, draft: RulesDraft, scope: string, target: string, kind: 'individual' | 'team', part: Partial<ScoringRuleSet>): RulesDraft {
+  const cur = effectiveRules(t, draft, scope).matchScoring[target] ?? {};
+  return setFieldValue(draft, scope, `matchScoring.${target}`, { ...cur, [kind]: { ...(cur[kind] ?? {}), ...part } });
+}
+
+/**
+ * 경기별 규칙 하나를 지운다. 이 범위 층에서 지운 뒤에도 상위(대회 전체) 층에서 이어받으면 0 표식을 적는다
+ * (Firebase는 null을 저장하지 못한다).
+ */
+export function removeMatchScoring(t: TournamentLike, draft: RulesDraft, scope: string, target: string): RulesDraft {
+  let layer = deletePath(layerOf(draft, scope), `matchScoring.${target}`);
+  let out = withLayer(draft, scope, layer);
+  if (effectiveRules(t, out, scope).matchScoring[target]) {
+    layer = setPath(layer, `matchScoring.${target}`, 0);
+    out = withLayer(out, scope, layer);
+  }
+  return out;
+}
+
 // ===== 검증 =====
 
 export type RuleIssueCode =
@@ -430,7 +501,8 @@ export type RuleIssueCode =
   | 'rotationInvalid'
   | 'rosterRange'
   | 'rosterBelowCourt'
-  | 'compositionSum';
+  | 'compositionSum'
+  | 'matchTarget';
 
 export interface RuleIssue {
   scope: string;
@@ -464,6 +536,10 @@ const NUMBER_CONSTRAINTS: Record<string, NumberConstraint> = {
   'standingsPoints.loss': { min: -99, max: 99, integer: false },
   'standingsPoints.walkoverWin': { min: -99, max: 99, integer: false },
   'standingsPoints.forfeitLoss': { min: -99, max: 99, integer: false },
+  'standingsPoints.winDecider': { min: -99, max: 99, integer: false },
+  'standingsPoints.lossDecider': { min: -99, max: 99, integer: false },
+  'standingsPoints.perSet': { min: -99, max: 99, integer: false },
+  'standingsPoints.doubleForfeit': { min: -99, max: 99, integer: false },
   'walkover.setScore': { min: 0, max: 99, integer: true },
   'finalRanking.rankingUpTo': { min: 0, max: 512, integer: true },
   'qualification.perGroup': { min: 1, max: 64, integer: true },
@@ -506,6 +582,21 @@ function validateScope(t: TournamentLike, draft: RulesDraft, scope: string): Rul
   }
   const rawCriteria = getPath(layer, 'tiebreak.criteria');
   if (rawCriteria !== undefined && toList(rawCriteria).length === 0) out.push({ scope, path: 'tiebreak.criteria', code: 'tiebreakEmpty' });
+
+  // 경기별 점수 규칙: 대상 키(결승·3/4위·key:경기 키·id:경기 ID)와 세트 수
+  const rawMatch = getPath(layer, 'matchScoring');
+  if (isObject(rawMatch)) {
+    for (const [target, rule] of Object.entries(rawMatch)) {
+      if (!isMatchScoringTarget(target)) { out.push({ scope, path: 'matchScoring', code: 'matchTarget', params: { target } }); continue; }
+      if (!isObject(rule)) continue;
+      for (const kind of ['individual', 'team'] as const) {
+        const part = rule[kind];
+        if (!isObject(part)) continue;
+        if ('setsToWin' in part) checkNumber(scope, 'matchScoring', part.setsToWin, { min: 1, max: 9, integer: true }, out);
+        if ('winScore' in part) checkNumber(scope, 'matchScoring', part.winScore, { min: 1, max: 99, integer: true }, out);
+      }
+    }
+  }
 
   const rawRound = getPath(layer, 'roundScoring');
   if (isObject(rawRound) && rawRound.fromRound !== 0) {

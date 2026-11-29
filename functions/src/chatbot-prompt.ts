@@ -31,6 +31,7 @@ export const SYSTEM_PROMPT = `당신은 쇼다운(Showdown) 시각장애인 탁�
 - 2점 차는 기본값이다(minLead, deuceEnabled:false면 1점 차). 동률 기본 순서: 승점 → 상대 전적 → 세트 득실 → 점수 득실 → 득점 → 관리자 결정.
 - 선수 최소 휴식 기본 30분(앞 경기 종료부터 다음 경기 시작까지). 풀리그(full_league)는 예선/결승 구분 없이 전체 리그가 곧 최종 순위.
 - 용어: "3세트"=setsToWin:2, "5세트"=setsToWin:3.
+- 승점 체계·동률 기준·기권·불참·시간 종료 처리·경기별 세트 수(결승만 5세트 등)는 update_rules로 바꾼다(stageId로 단계별). 동률 순서는 자유다(예: "승점 → 세트 득실 → 골 득실 → 승자승" = tiebreakCriteria ["points","set_difference","point_difference","h2h_wins"]). "동률자끼리" 기준은 h2h_*. 프리셋은 시작점일 뿐이다.
 - 시간 제한은 기본으로 없다. 요강에 있을 때만 timeLimitMinutes(+timeLimitUnit per_set/per_match, goldenGoalMode next_point/goal_only)를 전달한다. 예: "세트당 30분" → timeLimitMinutes:30, timeLimitUnit:"per_set". 이미 만든 대회는 update_tournament(stageId로 단계별). IBSA 승인 대회는 시간 제한 경기가 금지된다.
 
 [다단계 흐름 — 대회마다 다르다. "지원 안 됨"이라고 답하지 마라]

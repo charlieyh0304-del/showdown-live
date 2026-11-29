@@ -23,10 +23,11 @@ export default function PlayerProfileView() {
   }, [players, decodedName]);
 
   const playerMatches = useMemo(() => {
-    return matches.filter(m =>
+    // 무효 경기(불참 remove 정책)는 전적·경기 목록에서 뺀다
+    return matches.filter(m => m.voided !== true && (
       m.player1Name === decodedName || m.player2Name === decodedName ||
       m.team1Name === decodedName || m.team2Name === decodedName
-    );
+    ));
   }, [matches, decodedName]);
 
   // 전적/통계는 대회 규칙을 따른다: 부전승(기권승·BYE)은 기본으로 기록된 점수(11:0)대로 일반 승리처럼 센다

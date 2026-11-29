@@ -405,6 +405,12 @@ export function useTournaments(limit?: number) {
     updates[`tournamentReferees/${id}`] = null;
     updates[`notifications/${id}`] = null;
     await update(ref(database), updates);
+    // 선수 비공개 정보(출생연도)는 별도 규칙 경로라 따로 지운다 — 규칙 배포 전에도 대회 삭제가 막히지 않도록 실패를 무시한다
+    try {
+      await update(ref(database), { [`playerPrivate/${id}`]: null });
+    } catch (err) {
+      console.warn('playerPrivate cleanup failed', err);
+    }
   }, []);
 
   return { tournaments, loading, addTournament, updateTournament, deleteTournament };
@@ -766,6 +772,38 @@ export function useTournamentLocalPlayers(tournamentId: string | null) {
   }, [tournamentId]);
 
   return { players, loading, addPlayer, updatePlayer, deletePlayer, addPlayersFromGlobal };
+}
+
+// ===== 선수 비공개 정보 (M1c): 출생 연도 =====
+/**
+ * 대회 선수의 출생 연도 (동률 기준 '나이'에만 쓴다). playerPrivate/{tid}/{선수 ID}/birthYear는 관리자만 읽고 쓴다
+ * (database.rules.json). 관전 화면·심판·서버 순위 계산에는 넘기지 않는다: 나이로 정한 순서는 관리자 결정으로 기록한다.
+ * enabled가 false면 구독하지 않는다(나이 기준을 쓰지 않는 대회).
+ */
+export function usePlayerBirthYears(tournamentId: string | null, enabled = true) {
+  const [birthYears, setBirthYears] = useState<Record<string, number>>({});
+  useEffect(() => {
+    if (!tournamentId || !enabled) { setBirthYears({}); return; }
+    const unsub = onValue(ref(database, `playerPrivate/${tournamentId}`), snap => {
+      const out: Record<string, number> = {};
+      const val = snap.val() as Record<string, { birthYear?: unknown }> | null;
+      for (const [id, v] of Object.entries(val ?? {})) {
+        if (v && typeof v.birthYear === 'number' && Number.isFinite(v.birthYear)) out[id] = v.birthYear;
+      }
+      setBirthYears(out);
+    }, () => setBirthYears({}));
+    return () => unsub();
+  }, [tournamentId, enabled]);
+  const setBirthYear = useCallback(async (playerId: string, year: number | null) => {
+    if (!tournamentId) return false;
+    try {
+      await set(ref(database, `playerPrivate/${tournamentId}/${playerId}/birthYear`), year);
+      return true;
+    } catch {
+      return false;
+    }
+  }, [tournamentId]);
+  return { birthYears, setBirthYear };
 }
 
 // ===== 대회별 심판 배정 =====

@@ -18,6 +18,7 @@ import {
   type FlowStage,
 } from "../shared/rules/progression";
 import { destinationHasMatches } from "../shared/rules/flowGenerate";
+import { dnpMatchUpdates } from "../shared/rules/dnp";
 import { finalRankingFor, genderAwards, placeOverridesOf, qualifyingOrderFrom } from "../shared/rules/finalRanking";
 import { resolveCompetitionRules } from "../shared/rules/competitionRules";
 import { resultContextFor } from "../shared/rules/standings";
@@ -302,9 +303,21 @@ export async function setFinalPlace(input: Data): Promise<string> {
   const pid = str(input.participantId) || people.find(p => p.name === str(input.participantName))?.id || "";
   if (!pid) return JSON.stringify({ error: "participantId 또는 participantName이 필요합니다.", code: "invalid_input" });
   const note = str(input.note);
+  let dnpMatches = 0;
   if (typeof input.dnp === "boolean") {
     await db.ref(`tournaments/${tid}/dnp/${pid}`).set(input.dnp ? true : null);
     await audit(tid, { kind: input.dnp ? "dnp_set" : "dnp_clear", participantId: pid, ...(note ? { note } : {}) });
+    // 남은 경기 (M1c): 대회 규칙(rules.dnp.groupPolicy)대로 부전패 또는 조 경기 무효. 풀면 이 처리로 기록한 경기만 되돌린다.
+    const ups = dnpMatchUpdates(data.tour, data.matches, pid, input.dnp);
+    if (ups.length > 0) {
+      const now = Date.now();
+      const bulk: Record<string, unknown> = {};
+      for (const u of ups) {
+        for (const [k, v] of Object.entries({ ...u.data, updatedAt: now })) bulk[`matches/${tid}/${u.matchId}/${k}`] = v;
+      }
+      await db.ref().update(bulk);
+      dnpMatches = ups.length;
+    }
   }
   if (input.reset === true) {
     await db.ref(`tournaments/${tid}/placeOverrides/${pid}`).remove();
@@ -315,5 +328,5 @@ export async function setFinalPlace(input: Data): Promise<string> {
   }
   const fresh = await load(tid);
   const view = fresh ? finalRankingFor(fresh.matches, fresh.tour) : { placements: [], unranked: [] };
-  return JSON.stringify({ success: true, finalPlacements: view.placements.map(p => ({ place: p.place, name: p.name, joint: p.joint, basis: p.basis })), unranked: view.unranked.map(u => ({ name: u.name, reason: u.reason })) });
+  return JSON.stringify({ success: true, ...(dnpMatches ? { dnpMatchesUpdated: dnpMatches } : {}), finalPlacements: view.placements.map(p => ({ place: p.place, name: p.name, joint: p.joint, basis: p.basis })), unranked: view.unranked.map(u => ({ name: u.name, reason: u.reason })) });
 }

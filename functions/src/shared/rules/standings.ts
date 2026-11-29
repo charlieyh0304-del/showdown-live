@@ -6,12 +6,14 @@
  * - 0:0 같은 끝나지 않은 세트는 세트로 세지 않는다.
  * - 부전승/BYE는 규칙(walkover.countInStandings / countInPlayerStats / byeCountsAsWalkover)에 따라
  *   기록된 점수(기본 11:0) 그대로 일반 승리처럼 집계한다. BYE-vs-BYE는 경기 없음.
- * - 승점은 standingsPoints(승/무/패/부전승/부전패)로 계산한다.
+ * - 승점은 standingsPoints 체계(승패 / 세트 스코어별 / 세트당)로 계산한다. 부전승·부전패·쌍방 불참은 따로 정한 승점.
+ * - 무효 경기(voided)는 어디에도 넣지 않는다.
  *
  * 순수 모듈. functions/src/shared/rules/standings.ts는 이 파일의 사본이다.
  */
 import {
   isTeamType,
+  matchStandingsPoints,
   matchWinnerByRules,
   resolveCompetitionRules,
   resolveMatchScoring,
@@ -52,8 +54,10 @@ export interface MatchLike {
   bracketPosition?: unknown;
   /** 흐름 단계 토너먼트 경기 키 (R1-M1, P3: shared/rules/progression.ts) */
   matchKey?: unknown;
-  /** 쌍방 불참(둘 다 부전패, 승자 없음, 둘 다 0점) */
+  /** 쌍방 불참(둘 다 부전패, 승자 없음, 승점 standingsPoints.doubleForfeit) */
   doubleForfeit?: unknown;
+  /** 무효 경기 (조에서 뺀 불참 선수의 경기 등, M1c): 순위·통계·참가자 목록에서 뺀다 */
+  voided?: unknown;
 }
 
 const str = (v: unknown): string => (typeof v === 'string' ? v : '');
@@ -85,6 +89,8 @@ export interface ResultRecord {
   ptsB: number;
   groupId: string;
   stageId: string;
+  /** 그 경기의 이겨야 하는 세트 수 (세트 스코어별 승점 by_sets의 결정 세트 판단) */
+  setsToWin?: number;
 }
 
 export interface ResultContext {
@@ -93,6 +99,8 @@ export interface ResultContext {
   purpose: CountPurpose;
   /** 경기마다 부전승 집계 규칙 (단계별 'BYE를 11:0으로 넣기' 설정, M1b). 없으면 rules.walkover. */
   walkoverFor?: (m: MatchLike) => CompetitionRules['walkover'];
+  /** 출생 연도 (나이 동률 기준, 관리자 화면만 가진 비공개 값). 없으면 나이 기준에서 멈춘다. */
+  birthYearOf?: (id: string) => number | undefined;
 }
 
 /** 대회 노드로 결과 문맥을 만든다 (경기마다 스테이지 규칙 반영) */
@@ -117,7 +125,7 @@ export function resultContextFor(tournament: TournamentLike | null | undefined, 
 
 /** 완료된 경기 하나를 정규화한다. 집계 대상이 아니면 null. */
 export function normalizeResult(m: MatchLike, ctx: ResultContext): ResultRecord | null {
-  if (!m || m.status !== 'completed') return null;
+  if (!m || m.status !== 'completed' || m.voided === true) return null;
   const s1 = sideOf(m, 1);
   const s2 = sideOf(m, 2);
   const real1 = isRealParticipantId(s1.id);
@@ -128,7 +136,7 @@ export function normalizeResult(m: MatchLike, ctx: ResultContext): ResultRecord 
   if (!walkoverCounts(m, wrules, ctx.purpose)) return null;
   if (m.doubleForfeit === true && real1 && real2) {
     // 쌍방 불참: 승자 없음, 둘 다 부전패(승점 forfeitLoss, 세트·점수 없음)
-    return { a: s1.id, b: s2.id, aName: s1.name, bName: s2.name, winner: null, walkover: 'forfeit', doubleForfeit: true, setsA: 0, setsB: 0, ptsA: 0, ptsB: 0, groupId: str(m.groupId), stageId: str(m.stageId) };
+    return { a: s1.id, b: s2.id, aName: s1.name, bName: s2.name, winner: null, walkover: 'forfeit', doubleForfeit: true, setsA: 0, setsB: 0, ptsA: 0, ptsB: 0, groupId: str(m.groupId), stageId: str(m.stageId), setsToWin: ctx.scoringFor(m).setsToWin };
   }
   if (!real1 || !real2) {
     // 상대가 없는 경기는 BYE일 때만 의미가 있다
@@ -179,6 +187,7 @@ export function normalizeResult(m: MatchLike, ctx: ResultContext): ResultRecord 
     setsA, setsB, ptsA, ptsB,
     groupId: str(m.groupId),
     stageId: str(m.stageId),
+    setsToWin: scoring.setsToWin,
   };
 }
 
@@ -243,21 +252,22 @@ export function aggregateStandings(
       row.setsLost += s.sa;
       row.pointsFor += s.pf;
       row.pointsAgainst += s.pa;
+      const need = r.setsToWin ?? 2;
       if (r.doubleForfeit) {
         row.losses++;
         row.walkoverLosses++;
-        row.points += sp.forfeitLoss;
+        row.points += sp.doubleForfeit;
       } else if (r.winner === null) {
         row.draws++;
-        row.points += sp.draw;
+        row.points += matchStandingsPoints(sp, 'draw', s.sf, s.sa, need);
       } else if (r.winner === s.id) {
         row.wins++;
         if (r.walkover) { row.walkoverWins++; row.points += sp.walkoverWin; }
-        else row.points += sp.win;
+        else row.points += matchStandingsPoints(sp, 'win', s.sf, s.sa, need);
       } else {
         row.losses++;
         if (r.walkover) { row.walkoverLosses++; row.points += sp.forfeitLoss; }
-        else row.points += sp.loss;
+        else row.points += matchStandingsPoints(sp, 'loss', s.sf, s.sa, need);
       }
     }
   }
@@ -268,6 +278,7 @@ export function aggregateStandings(
 export function participantsOf(matches: ReadonlyArray<MatchLike>): Array<{ id: string; name: string }> {
   const seen = new Map<string, string>();
   for (const m of matches) {
+    if (m.voided === true) continue;
     for (const side of [1, 2] as const) {
       const s = sideOf(m, side);
       if (isRealParticipantId(s.id) && !seen.has(s.id)) seen.set(s.id, s.name);

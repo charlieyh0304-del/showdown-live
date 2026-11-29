@@ -2,12 +2,12 @@ import { useState, useMemo, useCallback, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { push, update, ref } from 'firebase/database';
 import { database } from '@shared/config/firebase';
-import { byeSetsFactory, computeFinalsSeeding, correctionResult, retirementSetsFor, walkoverSetsFor } from '@shared/utils/competition';
+import { byeSetsFactory, computeFinalsSeeding, correctionResult, disqualificationSetsFor, retirementSetsFor, walkoverSetsFor } from '@shared/utils/competition';
 import { showSuccess, showError } from '@shared/utils/toast';
 import { combineWriteResults, notifyWriteOutcome, notifyTournamentWrite, toFirebaseValue, type WriteResult } from '@shared/utils/dataWrites';
 import { buildSingleEliminationSkeleton, fifthToEighthStageId, thirdPlaceStageId } from '@shared/utils/bracketSkeleton';
 import { resolveCompetitionRules } from '@shared/rules/competitionRules';
-import { retirementMatchFlags } from '@shared/rules/walkover';
+import { disqualificationMatchFlags, retirementMatchFlags } from '@shared/rules/walkover';
 import { stageMatchesOf, usesFlow } from '@shared/rules/progression';
 import PdfDownloadButton from '@shared/components/PdfDownloadButton';
 import TieDecisionPanel from './TieDecisionPanel';
@@ -66,7 +66,7 @@ export default function StatusTab({ tournament, matches, updateTournament, updat
   const [walkoverReason, setWalkoverReason] = useState('');
   const [walkoverSaving, setWalkoverSaving] = useState(false);
   /** 결과 종류: forfeit = 규정 불이행 패(부전승), retired = 경기 포기(얻은 점수 유지) */
-  const [walkoverKind, setWalkoverKind] = useState<'forfeit' | 'retired'>('forfeit');
+  const [walkoverKind, setWalkoverKind] = useState<'forfeit' | 'retired' | 'disqualified'>('forfeit');
 
   const filtered = useMemo(() => {
     if (filter === 'all') return matches;
@@ -319,6 +319,8 @@ export default function StatusTab({ tournament, matches, updateTournament, updat
       const result = await updateMatch(correctionMatch.id, {
         sets: newSets,
         winnerId: newWinnerId,
+        // 수정한 결과는 관리자 결과: 불참(DNP) 자동 부전패 표시를 지워 불참을 풀어도 되돌리지 않게 한다
+        dnpForfeit: null,
         scoreHistory: [...existingHistory, historyEntry],
       });
 
@@ -360,6 +362,8 @@ export default function StatusTab({ tournament, matches, updateTournament, updat
     if (walkoverKind === 'retired') {
       return retirementSetsFor(m, tournament, isP1Winner ? 2 : 1, winnerId, isP1Winner ? p2Id : p1Id);
     }
+    // 실격: 얻은 점수를 지우고 모든 세트 목표 점수:0 (부전승 점수 설정과 상관없이)
+    if (walkoverKind === 'disqualified') return disqualificationSetsFor(m, tournament, isP1Winner ? 1 : 2, winnerId);
     // 부전승 = 대회 규칙의 부전승 점수 × 이겨야 하는 세트 수 (기본 11:0, 3세트제 → 2세트, 팀 31:0)
     return walkoverSetsFor(m, tournament, isP1Winner ? 1 : 2, winnerId);
   };
@@ -373,7 +377,7 @@ export default function StatusTab({ tournament, matches, updateTournament, updat
         scoringPlayer: '',
         actionPlayer: 'admin',
         actionType: walkoverKind === 'retired' ? 'retired' : 'walkover',
-        actionLabel: `${walkoverKind === 'retired' ? t('admin.tournamentDetail.walkoverModal.resultRetired') : t('admin.tournamentDetail.statusTab.walkoverBadge')}: ${walkoverReason.trim()}`,
+        actionLabel: `${walkoverKind === 'retired' ? t('admin.tournamentDetail.walkoverModal.resultRetired') : walkoverKind === 'disqualified' ? t('admin.tournamentDetail.walkoverModal.resultDisqualified') : t('admin.tournamentDetail.statusTab.walkoverBadge')}: ${walkoverReason.trim()}`,
         points: 0,
         set: 0,
         server: '',
@@ -388,14 +392,19 @@ export default function StatusTab({ tournament, matches, updateTournament, updat
       const reason = walkoverReason.trim();
       // 경기 포기: 대회 규칙의 처리 방식을 따른다. '규정 불이행 패처럼'이면 부전승으로도 표시해 부전승 규칙으로 집계하고,
       // 그 밖에는 실제 경기로 집계한다(부전승 표시를 지우고 기권 표시만 남긴다).
+      // 실격은 부전승으로 집계하고(승점 부전승/부전패) 실격 표시를 남긴다
       const flags = walkoverKind === 'retired'
         ? retirementMatchFlags(resolveCompetitionRules(tournament, walkoverMatch.stageId), reason)
-        : { walkover: true as const, walkoverReason: reason, retired: null, retiredReason: null };
+        : walkoverKind === 'disqualified'
+          ? disqualificationMatchFlags(reason)
+          : { walkover: true as const, walkoverReason: reason, retired: null, retiredReason: null, disqualified: null, disqualifiedReason: null };
 
       const result = await updateMatch(walkoverMatch.id, {
         status: 'completed',
         winnerId: walkoverWinnerId,
         ...flags,
+        // 관리자가 직접 기록한 결과: 불참(DNP) 자동 부전패 표시를 지워 불참을 풀어도 되돌리지 않게 한다
+        dnpForfeit: null, doubleForfeit: null,
         sets: resultSets,
         scoreHistory: [...existingHistory, historyEntry],
       });
@@ -406,7 +415,7 @@ export default function StatusTab({ tournament, matches, updateTournament, updat
         showError(t('admin.tournamentDetail.statusTab.walkoverError'));
         return;
       }
-      notifyWriteOutcome(outcome, t, t(walkoverKind === 'retired' ? 'admin.tournamentDetail.statusTab.retiredProcessed' : 'admin.tournamentDetail.statusTab.walkoverProcessed'));
+      notifyWriteOutcome(outcome, t, t(walkoverKind === 'retired' ? 'admin.tournamentDetail.statusTab.retiredProcessed' : walkoverKind === 'disqualified' ? 'admin.tournamentDetail.statusTab.disqualifiedProcessed' : 'admin.tournamentDetail.statusTab.walkoverProcessed'));
       closeWalkoverModal();
     } catch (err) {
       console.error('부전승 처리 오류:', err);
@@ -517,6 +526,7 @@ export default function StatusTab({ tournament, matches, updateTournament, updat
                       nameOf={id => participantName.get(id) || id}
                       groupLabel={scope => qualifyingGroupNames.get(scope) || scope || t('common.competitionRules.tie.league')}
                       updateTournament={updateTournament}
+                      tournamentId={tournament.id}
                     />
                     {tournament.type !== 'randomTeamLeague' && (
                       <button className="btn btn-success w-full" onClick={handleAdvanceToFinals} disabled={creatingFinals} aria-busy={creatingFinals} aria-label={t('admin.tournamentDetail.statusTab.createFinalsBracket')}>
@@ -598,7 +608,7 @@ export default function StatusTab({ tournament, matches, updateTournament, updat
                   {match.scheduledDate && <span className="text-sm text-gray-500">{match.scheduledDate}</span>}
                   {match.scheduledTime && <span className={`text-sm ${match.actualStartTime ? 'text-gray-500 line-through' : 'text-cyan-400'}`}>{match.scheduledTime}</span>}
                   {match.actualStartTime && <span className="text-sm text-green-400">{match.actualStartTime}</span>}
-                  {match.walkover && (
+                  {match.walkover && !match.voided && (
                     <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-orange-600 text-white">
                       {t('admin.tournamentDetail.bracketTab.walkoverBadge')} ({match.type === 'individual'
                         ? (match.winnerId === match.player1Id ? match.player1Name : match.player2Name)
@@ -606,7 +616,8 @@ export default function StatusTab({ tournament, matches, updateTournament, updat
                     </span>
                   )}
                   <span className={`px-3 py-1 rounded-full text-sm font-bold ${STATUS_COLORS[match.status]}`}>
-                    {STATUS_ICONS[match.status]} {t(STATUS_LABEL_KEYS[match.status])}
+                    {/* 무효 경기(불참 remove 정책)는 결과가 아니다: 완료 대신 무효로 표시한다 */}
+                    {match.voided ? t('common.matchStatus.voided') : <>{STATUS_ICONS[match.status]} {t(STATUS_LABEL_KEYS[match.status])}</>}
                   </span>
                   {match.status !== 'completed' && (
                     <button
@@ -620,7 +631,7 @@ export default function StatusTab({ tournament, matches, updateTournament, updat
                 </div>
               </div>
 
-              {match.status === 'completed' && match.walkover && match.walkoverReason && !match.retired && (
+              {match.status === 'completed' && !match.voided && match.walkover && match.walkoverReason && !match.retired && (
                 <div className="text-sm text-orange-300 mt-1">
                   {t('admin.tournamentDetail.statusTab.walkoverReason', { reason: match.walkoverReason })}
                 </div>
@@ -632,7 +643,7 @@ export default function StatusTab({ tournament, matches, updateTournament, updat
                 </div>
               )}
 
-              {match.status === 'completed' && match.sets && (
+              {match.status === 'completed' && !match.voided && match.sets && (
                 <div className="flex items-center gap-2 flex-wrap mt-2">
                   <div className="flex gap-2 flex-wrap">
                     {(() => {
@@ -830,7 +841,7 @@ export default function StatusTab({ tournament, matches, updateTournament, updat
 
             <fieldset className="mb-4 space-y-2">
               <legend className="block text-sm font-semibold mb-1">{t('admin.tournamentDetail.walkoverModal.resultLegend')}</legend>
-              {(['forfeit', 'retired'] as const).map(kind => (
+              {(['forfeit', 'retired', 'disqualified'] as const).map(kind => (
                 <label key={kind} className="flex items-start gap-3 cursor-pointer">
                   <input
                     type="radio"
@@ -842,8 +853,8 @@ export default function StatusTab({ tournament, matches, updateTournament, updat
                     aria-describedby={`walkover-kind-${kind}-help`}
                   />
                   <span>
-                    <span className="font-semibold block">{t(kind === 'forfeit' ? 'admin.tournamentDetail.walkoverModal.resultForfeit' : 'admin.tournamentDetail.walkoverModal.resultRetired')}</span>
-                    <span id={`walkover-kind-${kind}-help`} className="text-gray-400 text-xs">{t(kind === 'forfeit' ? 'admin.tournamentDetail.walkoverModal.resultForfeitHelp' : 'admin.tournamentDetail.walkoverModal.resultRetiredHelp')}</span>
+                    <span className="font-semibold block">{t(`admin.tournamentDetail.walkoverModal.${kind === 'forfeit' ? 'resultForfeit' : kind === 'retired' ? 'resultRetired' : 'resultDisqualified'}`)}</span>
+                    <span id={`walkover-kind-${kind}-help`} className="text-gray-400 text-xs">{t(`admin.tournamentDetail.walkoverModal.${kind === 'forfeit' ? 'resultForfeitHelp' : kind === 'retired' ? 'resultRetiredHelp' : 'resultDisqualifiedHelp'}`)}</span>
                   </span>
                 </label>
               ))}

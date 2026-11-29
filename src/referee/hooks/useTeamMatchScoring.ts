@@ -28,7 +28,7 @@ import {
 import { firstServerOfSet, setEndOutcome, undoSetTransition, type SetEndOutcome } from './teamScoringModel';
 import { applyGoldenPoint, clockFrom, matchDecidedBy, startClock, stripTimeDecision } from '@shared/rules/timeLimit';
 import { useMatchClock } from './useMatchClock';
-import { clockAutoPauseReason, nextSetClockPatch, planGoldenCoinToss, planTimeExpiry, undoneSetClockPatch } from './timeLimitModel';
+import { clockAutoPauseReason, finishedSetSets, nextSetClockPatch, planGoldenCoinToss, planTimeExpiry, scoringBlockedByClock, undoneSetClockPatch } from './timeLimitModel';
 import { serverNow } from '@shared/utils/serverTime';
 import type { ScoreActionType, ScoreHistoryEntry, SubstitutionRecord } from '@shared/types';
 import {
@@ -465,7 +465,7 @@ export function useTeamMatchScoring(
     }
     const golden = goldenPhase === 'playing';
     // 시간이 끝나 세트(경기)가 정해졌으면(골든골 아님) 더 넣지 않는다
-    if (!golden && clockFrom(match.clock)?.expired) return;
+    if (!golden && scoringBlockedByClock(match.clock)) return;
 
     startProcessing();
     try {
@@ -573,7 +573,8 @@ export function useTeamMatchScoring(
 
     sets[ci] = cs;
     // 골든골 중 끝내지 않는 점수(goal_only의 반칙)는 세트를 끝내지 않는다
-    const setEnd = golden && !goldenDecisive ? null : setEndOutcome(match, sets, ci, rules, {
+    // 시간이 끝난 뒤 끝까지 한 세트(finish_set)면 세트 승수가 앞선 쪽이 이기고, 같으면 다음 세트가 골든골
+    const setEnd = golden && !goldenDecisive ? null : setEndOutcome(match, finishedSetSets(match.clock, sets, ci, rules), ci, rules, {
       sideIds: [match.team1Id ?? 'team1', match.team2Id ?? 'team2'],
       serverName: side => (side === 'player1' ? t1Name : t2Name),
       time: formatTime(),
@@ -682,10 +683,10 @@ export function useTeamMatchScoring(
     });
     if (!plan) return;
     longWhistle();
-    if (plan.kind === 'golden_goal') {
+    if (plan.kind === 'golden_goal' || plan.kind === 'finish_set') {
       const ok = await updateMatch(plan.update);
       if (!ok) { notifyUpdateFailed(); return; }
-      const msg = t('common.matchClock.expiredTie');
+      const msg = t(plan.kind === 'finish_set' ? 'common.matchClock.expiredFinishSet' : 'common.matchClock.expiredTie');
       setLastAction(`⏱️ ${msg}`);
       setAnnouncement(msg);
       return;
@@ -704,9 +705,10 @@ export function useTeamMatchScoring(
     const wins = setWinsByRules(plan.sets, rules);
     const winnerSide = plan.matchWinner ?? plan.setWinner;
     const winnerName = winnerSide === 1 ? t1n : winnerSide === 2 ? t2n : '';
-    const msg = plan.matchWinner
+    const base = plan.matchWinner
       ? t('common.matchClock.expiredMatchWin', { name: winnerName, p1: cs.player1Score, p2: cs.player2Score, s1: wins.player1, s2: wins.player2 })
       : t('common.matchClock.expiredSetWin', { name: winnerName, num: ci + 1, p1: cs.player1Score, p2: cs.player2Score });
+    const msg = plan.goldenNextSet ? `${base} ${t('common.matchClock.goldenNextSet')}` : base;
     setLastAction(`⏱️ ${msg}`);
     setAnnouncement(msg);
     if (setEnd?.kind === 'next_set') setPendingSideChange(true);

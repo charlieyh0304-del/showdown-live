@@ -42,9 +42,11 @@ export default function MatchListItem({ row, tournamentId, slotLabel, tournament
     : t('spectator.schedule.timeTbd');
   const stage = stageLabel(m);
   const sets = Array.isArray(m.sets) ? m.sets : [];
-  const wins = m.status !== 'pending' && sets.length > 0 ? matchSetWins(m, tournament) : null;
+  // 무효 경기(불참 remove 정책)는 결과가 아니다: 세트 점수·승패 없이 '무효'로 읽는다
+  const voided = m.voided === true;
+  const wins = !voided && m.status !== 'pending' && sets.length > 0 ? matchSetWins(m, tournament) : null;
   let result = '';
-  if (perspectiveKey && m.status === 'completed' && m.winnerId) {
+  if (perspectiveKey && !voided && m.status === 'completed' && m.winnerId) {
     const mine = [m.player1Id, m.team1Id, m.player1Name, m.team1Name].includes(perspectiveKey) ? 1 : 2;
     const winSide = m.winnerId === m.player1Id || m.winnerId === m.team1Id ? 1 : 2;
     result = mine === winSide ? t('spectator.playerProfile.win') : t('spectator.playerProfile.loss');
@@ -68,7 +70,7 @@ export default function MatchListItem({ row, tournamentId, slotLabel, tournament
           <span style={s2.undecided ? { color: '#9ca3af', fontStyle: 'italic' } : undefined}>{s2.undecided ? s2.srText : s2.text}</span>
         </span>
         <span style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap', fontSize: '0.875rem' }}>
-          <span style={{ color: STATUS_COLOR[m.status] || '#d1d5db', fontWeight: 'bold' }}><Sep />{t(`spectator.schedule.status.${m.status}`)}</span>
+          <span style={{ color: STATUS_COLOR[m.status] || '#d1d5db', fontWeight: 'bold' }}><Sep />{voided ? t('common.matchStatus.voided') : t(`spectator.schedule.status.${m.status}`)}</span>
           {wins && <span><Sep />{t('spectator.schedule.setScore', { s1: wins.player1, s2: wins.player2 })}</span>}
           {result && <span style={{ fontWeight: 'bold' }}><Sep />{result}</span>}
           {m.refereeName && <span style={{ color: '#9ca3af' }}><Sep />{t('spectator.schedule.referee', { name: m.refereeName })}</span>}

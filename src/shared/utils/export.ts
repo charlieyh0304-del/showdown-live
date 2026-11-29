@@ -37,7 +37,7 @@ export function exportResultsCSV(tournament: Tournament, matches: Match[], playe
 
   lines.push('');
   lines.push(`=== ${tr('matchResults', 'Match Results')} ===`);
-  const completed = matches.filter(m => m.status === 'completed');
+  const completed = matches.filter(m => m.status === 'completed' && m.voided !== true); // 무효 경기는 결과가 아니다
   if (isTeam) {
     lines.push(`${tr('matchNumber', '#')},${tr('team1', 'Team 1')},${tr('team2', 'Team 2')},${tr('score', 'Score')},${tr('winner', 'Winner')},${tr('walkover', 'Walkover')}`);
     completed.forEach((m, i) => {
@@ -69,7 +69,7 @@ export function downloadCSV(content: string, filename: string): void {
 
 export function exportPrintableHTML(tournament: Tournament, matches: Match[], players: Player[], _teams: Team[], t?: TFunction): string {
   const isTeam = tournament.type === 'team' || tournament.type === 'randomTeamLeague';
-  const completed = matches.filter(m => m.status === 'completed');
+  const completed = matches.filter(m => m.status === 'completed' && m.voided !== true); // 무효 경기는 결과가 아니다
   const tr = (key: string, fallback: string) => t ? t(`common.export.${key}`) : fallback;
   const lang = t ? (t('common.appName') === '쇼다운' ? 'ko' : 'en') : 'ko';
 

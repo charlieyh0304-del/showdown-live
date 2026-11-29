@@ -11,6 +11,7 @@ export function clockStateKey(c: MatchClock | null): string {
   if (!c) return 'notStarted';
   if (c.goldenGoal === 'coin_toss') return 'goldenToss';
   if (c.goldenGoal === 'playing') return 'golden';
+  if (c.expired && c.finishingSet) return 'finishingSet';
   if (c.expired) return 'expired';
   if (!c.started) return 'notStarted';
   if (isClockRunning(c)) return 'running';

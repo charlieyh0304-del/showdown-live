@@ -9,6 +9,8 @@ import { notifyTournamentWrite } from '@shared/utils/dataWrites';
 import { resolveCompetitionRules } from '@shared/rules/competitionRules';
 import { primaryCoachName, rosterOf, teamRosterWrite, type RosterEntry, type StaffEntry } from '@shared/rules/teamComposition';
 import TeamRosterEditor, { type TeamRosterDraft } from './TeamRosterEditor';
+import PlayerBirthYears from './PlayerBirthYears';
+import { usesAgeTiebreak } from '@shared/rules/competitionRules';
 
 /** 팀 노드에 새 명단(roster/staff)과 옛 필드(memberIds/memberNames/coachName)를 함께 넣는다 */
 function withRoster(tm: Team, roster: RosterEntry[], staff: StaffEntry[]): Team {
@@ -449,6 +451,9 @@ function PlayersTab({ tournament, tournamentPlayers, globalPlayers, addTournamen
         )}
       </div>
       )}
+
+      {/* 출생 연도 (비공개, 동률 기준 '나이'를 쓸 때만, M1c) */}
+      {!isTeamType && usesAgeTiebreak(tournament) && <PlayerBirthYears tournamentId={tournament.id} players={tournamentPlayers} />}
 
       {isTeamType && (
         <div className="card space-y-4">

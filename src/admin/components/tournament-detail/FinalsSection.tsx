@@ -144,6 +144,7 @@ export default function FinalsSection({
               nameOf={id => idToName.get(id) || id}
               groupLabel={scope => groupIdToName.get(scope) || scope || t('common.competitionRules.tie.league')}
               updateTournament={updateTournament}
+              tournamentId={tournament.id}
             />
 
             {/* 조별 순위 현황 */}
@@ -365,6 +366,7 @@ export default function FinalsSection({
         nameOf={id => idToName.get(id) || id}
         groupLabel={scope => groupIdToName.get(scope) || scope || t('common.competitionRules.tie.league')}
         updateTournament={updateTournament}
+        tournamentId={tournament.id}
       />
 
       {/* 시드 배치 (자동 모드만): 예선 순위 → 표준 시드 위치 + 조 교차(같은 조 1라운드 회피). 진출자가 정해져야 동작한다 */}

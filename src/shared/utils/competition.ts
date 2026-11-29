@@ -5,7 +5,7 @@
 import type { Match, MatchType, SetScore, Tournament } from '../types';
 import { matchWinnerByRules, resolveCompetitionRules, resolveMatchScoring, setWinnerOf, toList } from '../rules/competitionRules';
 import { customPairingOrder } from '../rules/progression';
-import { buildByeSets, buildRetirementSets, buildWalkoverSets, isRealParticipantId } from '../rules/walkover';
+import { buildByeSets, buildDisqualificationSets, buildRetirementSets, buildWalkoverSets, isRealParticipantId } from '../rules/walkover';
 import { resultContextFor } from '../rules/standings';
 import { selectQualifiers, type QualificationResult } from '../rules/qualification';
 import { crossGroupSeedOrder, placeSeeds, nextPowerOfTwo } from '../rules/seeding';
@@ -21,6 +21,19 @@ export function walkoverSetsFor(
 ): SetScore[] {
   const rules = resolveCompetitionRules(tournament, match.stageId);
   return buildWalkoverSets(resolveMatchScoring(match, tournament), rules.walkover, winnerSide, winnerId);
+}
+
+/**
+ * 실격 세트 (M1c): 얻은 점수를 지우고 모든 세트를 그 경기의 목표 점수:0 (개인 11:0 × 이겨야 하는 세트 수, 단체 31:0).
+ * 부전승 점수 설정과 상관없다.
+ */
+export function disqualificationSetsFor(
+  match: Pick<Match, 'type' | 'stageId' | 'appliedScoringRules' | 'roundLabel' | 'bracketRound'>,
+  tournament: RulesTournament,
+  winnerSide: 1 | 2,
+  winnerId: string,
+): SetScore[] {
+  return buildDisqualificationSets(resolveMatchScoring(match, tournament), winnerSide, winnerId);
 }
 
 /**

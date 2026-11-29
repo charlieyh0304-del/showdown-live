@@ -110,6 +110,34 @@ export interface RetirementMatchFlags {
   walkoverReason: string | null;
   retired: true;
   retiredReason: string;
+  /** 실격 표시를 지운다 (기권으로 다시 기록할 때) */
+  disqualified: null;
+  disqualifiedReason: null;
+}
+
+export interface DisqualificationMatchFlags {
+  walkover: true;
+  walkoverReason: string;
+  disqualified: true;
+  disqualifiedReason: string;
+  retired: null;
+  retiredReason: null;
+}
+
+/**
+ * 실격(규정 위반·지각 몰수 등) 표시. 부전승으로 집계한다(승점 walkoverWin / forfeitLoss, 부전승 집계 규칙).
+ * 기권(retirement)과 달리 얻은 점수를 지운다: 세트는 buildDisqualificationSets.
+ */
+export function disqualificationMatchFlags(reason: string): DisqualificationMatchFlags {
+  return { walkover: true, walkoverReason: reason, disqualified: true, disqualifiedReason: reason, retired: null, retiredReason: null };
+}
+
+/**
+ * 실격 세트: 얻은 점수를 지우고 모든 세트를 목표 점수 : 0 (개인 11:0 × 이겨야 하는 세트 수, 팀 31:0).
+ * 부전승 점수 설정(walkover.setScore)과 상관없이 그 경기의 목표 점수다(IBSA 규칙 위반 패 11:0, 11:0, 11:0).
+ */
+export function buildDisqualificationSets(scoring: ScoringRuleSet, winnerSide: 1 | 2, winnerId: string | null): WalkoverSet[] {
+  return buildWalkoverSets(scoring, { setScore: null, byeCountsAsWalkover: true, countInStandings: true, countInPlayerStats: true }, winnerSide, winnerId);
 }
 
 /**
@@ -125,6 +153,8 @@ export function retirementMatchFlags(rules: Pick<CompetitionRules, 'retirement'>
     walkoverReason: asWalkover ? reason : null,
     retired: true,
     retiredReason: reason,
+    disqualified: null,
+    disqualifiedReason: null,
   };
 }
 
@@ -160,6 +190,8 @@ function scoreNum(v: unknown): number {
  *   상대가 이겨야 하는 세트 수에 이를 때까지 남은 세트는 0:목표 점수다.
  *   예) 3세트제, 기권 쪽이 1번: 11:5, 7:2에서 기권 → 11:5, 7:11, 0:11
  * - as_walkover(규정 불이행 패처럼): 얻은 점수를 지우고 모든 세트를 부전승 점수로 기록한다(buildWalkoverSets).
+ * - keep_sets(리그컵): 이미 끝난 세트는 그대로 두고, 진행 중이던 세트부터는 0:목표 점수(기권 쪽 점수를 지운다).
+ *   예) 1세트 승리 후 2세트 중 기권 → 11:7, 0:11, 0:11 (세트 1:2 패) / 1세트 중 기권 → 0:11, 0:11 (0:2 패)
  * - as_recorded: 기록된 점수를 그대로 둔다(승자는 경기의 winnerId로만 정해진다).
  * 진행 중 세트의 상대 점수 = max(목표 점수, 기권 쪽 점수 + 최소 점수 차): 패자가 목표-1 이상이면 패자+2.
  *
@@ -215,7 +247,8 @@ export function buildRetirementSets(
       if (done === winnerSide) winnerSets++;
       continue;
     }
-    // 진행 중 세트: 상대에게 준다. 기권한 쪽 점수는 남긴다.
+    // 진행 중 세트: 상대에게 준다. keep_played는 기권한 쪽 점수를 남기고, keep_sets는 남은 세트와 같이 0:목표 점수로 둔다.
+    if (rules.retirement.mode === 'keep_sets') break;
     const retScore = retiringSide === 1 ? p1 : p2;
     const oppScore = Math.max(target, retScore + lead, retiringSide === 1 ? p2 : p1);
     out.push({

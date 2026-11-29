@@ -5,7 +5,7 @@ import { resolveCompetitionRules, isTeamType } from '@shared/rules/competitionRu
 import { groupStageIdOf } from '@shared/utils/ranking';
 import GroupsTab from '../tournament/GroupsTab';
 import RankingTab from '../tournament/RankingTab';
-import { describeStandingsRules } from '../../utils/rulesSentence';
+import { describeMatchRules, describeStandingsRules } from '../../utils/rulesSentence';
 import { flowStagesOf, usesFlow } from '@shared/rules/progression';
 import { describeFlowText } from '@shared/utils/flowText';
 
@@ -28,7 +28,8 @@ export default function StandingsSection({ matches, tournament, isFavorite, onSe
   const team = isTeamType(tournament.type);
   const rulesText = useMemo(() => {
     const rules = resolveCompetitionRules(tournament, (hasGroups ? groupStageIdOf(groupMatches, tournament) : undefined) ?? rulesStageId);
-    return describeStandingsRules(rules, t, { hasGroups, kind: team ? 'team' : 'individual' });
+    const kind = team ? 'team' : 'individual';
+    return `${describeStandingsRules(rules, t, { hasGroups, kind })} ${describeMatchRules(rules, t, kind)}`;
   }, [tournament, groupMatches, hasGroups, team, t, rulesStageId]);
 
   // 다단계 흐름: 누가 어느 단계로 가고 어느 단계가 몇 위를 정하는지 문장으로

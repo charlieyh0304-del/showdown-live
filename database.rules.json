@@ -65,6 +65,16 @@
         }
       }
     },
+    "playerPrivate": {
+      "$tournamentId": {
+        ".read": "auth.token.role === 'admin'",
+        ".write": "auth.token.role === 'admin'",
+        "$playerId": {
+          "birthYear": { ".validate": "newData.isNumber() && newData.val() >= 1900 && newData.val() <= 2100" },
+          "$other": { ".validate": false }
+        }
+      }
+    },
     "schedule": {
       ".read": true,
       "$tournamentId": { ".write": "auth.token.role === 'admin'" }

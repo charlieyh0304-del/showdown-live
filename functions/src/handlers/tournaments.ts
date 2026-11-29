@@ -5,6 +5,8 @@ import { db, hashPinSHA256, hashPinPBKDF2 } from "../db-helpers";
 import { DEFAULT_INDIVIDUAL_SCORING, DEFAULT_TEAM_SCORING, isTeamType } from "../shared/rules/competitionRules";
 import { rankingConfigUpdate, timeLimitRuleUpdate } from "../lib/tournament-update";
 import { teamCompositionRuleUpdate } from "../lib/team-ops";
+import { rulesLayerUpdate } from "../lib/rules-update";
+import { resolveCompetitionRules } from "../shared/rules/competitionRules";
 
 // ===== PIN brute force 방어: RTDB 기반 rate limiter =====
 const RL_WINDOW_MS = 10 * 60 * 1000;   // 10분 윈도우
@@ -125,6 +127,33 @@ export async function updateTournament(input: Record<string, unknown>): Promise<
   return JSON.stringify({ success: true, message: "대회 정보 수정 완료" });
 }
 
+/**
+ * 경기 규칙 바꾸기 (M1c): 승점 체계·동률 기준·기권·불참·시간 종료 처리·경기별 점수 규칙.
+ * 대회 전체(rules/…) 또는 stageId 스테이지(stages/{키}/rules/…)에 쓴다. 결과로 바뀐 유효 규칙을 요약해 돌려준다.
+ */
+export async function updateRules(input: Record<string, unknown>): Promise<string> {
+  const tid = typeof input.tournamentId === "string" ? input.tournamentId : "";
+  const snap = await db.ref(`tournaments/${tid}`).once("value");
+  if (!tid || !snap.exists()) return JSON.stringify({ error: "대회를 찾을 수 없습니다." });
+  const cur = snap.val() as Record<string, unknown>;
+  const r = rulesLayerUpdate(cur, input);
+  if ("error" in r) return JSON.stringify({ error: r.error });
+  await db.ref(`tournaments/${tid}`).update({ ...r.updates, updatedAt: Date.now() });
+  const fresh = (await db.ref(`tournaments/${tid}`).once("value")).val() as Record<string, unknown>;
+  const eff = resolveCompetitionRules(fresh, typeof input.stageId === "string" ? input.stageId : undefined);
+  return JSON.stringify({
+    success: true,
+    changed: r.summary,
+    rules: {
+      standingsPoints: eff.standingsPoints,
+      tiebreak: { criteria: eff.tiebreak.criteria, restartForRemaining: eff.tiebreak.headToHeadMode === "recursive", unresolved: eff.tiebreak.unresolved },
+      retirementMode: eff.retirement.mode,
+      dnpGroupPolicy: eff.dnp.groupPolicy,
+      matchScoring: eff.matchScoring,
+    },
+  });
+}
+
 export async function deleteTournament(tid: string, pin: string): Promise<string> {
   const tourCheck = await db.ref(`tournaments/${tid}`).once("value");
   if (!tourCheck.exists()) return JSON.stringify({ error: "대회를 찾을 수 없습니다." });
@@ -177,6 +206,7 @@ export async function deleteTournament(tid: string, pin: string): Promise<string
     [`tournaments/${tid}`]: null,
     [`matches/${tid}`]: null,
     [`tournamentPlayers/${tid}`]: null,
+    [`playerPrivate/${tid}`]: null,
     [`schedule/${tid}`]: null,
     [`teams/${tid}`]: null,
   };

@@ -48,6 +48,18 @@ export interface ScoringRuleSet {
    * goal_only = 실제 골(2점)만 승부를 낸다(반칙 점수는 들어가지만 끝내지 않는다).
    */
   goldenGoalMode?: GoldenGoalMode;
+  /**
+   * 경기 전체 시간(per_match)이 끝났을 때의 처리 (M1c). 없으면 match_leader.
+   * - match_leader: 진행 중 세트를 앞선 쪽이 가져가고, 세트 승수가 많은 쪽(같으면 그 세트를 가져간 쪽)이 이긴다.
+   *   진행 중 세트가 동점이면 세트 승수가 많은 쪽, 그것도 같으면 골든골 (기본, M0f)
+   * - finish_set: 진행 중 세트는 끝까지 한다. 끝난 뒤 세트 승수가 많은 쪽이 이기고, 같으면 다음 세트를 골든골로 (2025~26 서울시장배).
+   *   결정 세트(양쪽 모두 한 세트만 더 이기면 되는 세트) 중이면 그 시점 점수로 앞선 쪽이 이기고, 동점이면 골든골.
+   * - completed_sets: 끝난 세트만 센다. 세트 승수가 많은 쪽이 이긴다(2세트 중 만료 → 1세트 승자 1:0, 2020 WILL-CUP).
+   *   세트 승수가 같으면 진행 중 세트를 앞선 쪽이 가져가 이기고, 동점이면 골든골.
+   * - set_then_golden: 진행 중 세트를 앞선 쪽이 가져간다(동점이면 그 세트 골든골). 그 뒤 세트 승수가 같으면 다음 세트를 골든볼로 (2019 WILL-CUP).
+   * 세트마다 시계(per_set)는 항상 "앞선 쪽이 그 세트를 가져가고, 동점이면 골든골"이다.
+   */
+  timeExpiryMode?: TimeExpiryMode;
   /** 한 사람(팀)이 연속으로 넣는 서브 수. 없으면 개인 2, 단체 3 (serve.ts servesPerTurnOf) */
   servesPerTurn?: number;
   /**
@@ -74,11 +86,14 @@ export type TimeLimitUnit = 'per_set' | 'per_match';
 export const TIME_LIMIT_UNITS: readonly TimeLimitUnit[] = ['per_set', 'per_match'];
 export type GoldenGoalMode = 'next_point' | 'goal_only';
 export const GOLDEN_GOAL_MODES: readonly GoldenGoalMode[] = ['next_point', 'goal_only'];
+export type TimeExpiryMode = 'match_leader' | 'finish_set' | 'completed_sets' | 'set_then_golden';
+export const TIME_EXPIRY_MODES: readonly TimeExpiryMode[] = ['match_leader', 'finish_set', 'completed_sets', 'set_then_golden'];
 
 /** 선택지 필드 (시간 제한 단위·골든골 방식). 잘못된 값·빈 값("")·null은 상위 값을 지운다(= 기본값). */
 const ENUM_SCORING_FIELDS: ReadonlyArray<readonly [keyof ScoringRuleSet, readonly string[]]> = [
   ['timeLimitUnit', TIME_LIMIT_UNITS],
   ['goldenGoalMode', GOLDEN_GOAL_MODES],
+  ['timeExpiryMode', TIME_EXPIRY_MODES],
 ];
 
 function copyEnumFields(from: Record<string, unknown>, to: Partial<ScoringRuleSet>) {
@@ -88,29 +103,125 @@ function copyEnumFields(from: Record<string, unknown>, to: Partial<ScoringRuleSe
   }
 }
 
+/**
+ * 동률 기준 (M1c 확장). 순서는 자유다(상대 전적을 맨 뒤에 둘 수도 있다: 승점 → 세트 득실 → 골 득실 → 승자승).
+ * - head_to_head·h2h_*: 지금 동률인 사람끼리의 경기만으로 계산한다(미니 테이블).
+ * - 나머지: 그 범위(조) 전체 경기 기록.
+ */
 export type TiebreakCriterion =
-  | 'points'            // 승점 (standingsPoints)
-  | 'wins'              // 승수
-  | 'head_to_head'      // 동률자끼리의 승점 (미니 테이블)
+  | 'points'               // 승점 (standingsPoints)
+  | 'wins'                 // 승수
+  | 'win_rate'             // 승률 (승 / 경기 수)
+  | 'head_to_head'         // 동률자끼리의 승점 (미니 테이블)
+  | 'h2h_wins'             // 동률자끼리의 승수 (승자승)
+  | 'h2h_set_difference'   // 동률자끼리의 세트 득실
+  | 'h2h_set_ratio'        // 동률자끼리의 세트 득실률
+  | 'h2h_point_difference' // 동률자끼리의 점수(골) 득실
+  | 'h2h_point_ratio'      // 동률자끼리의 점수 득실률
   | 'set_difference'
   | 'point_difference'
-  | 'points_scored'
+  | 'points_scored'        // 총득점 (다득점)
+  | 'points_conceded'      // 최소 실점 (적을수록 앞)
   | 'set_ratio'
   | 'point_ratio'
-  | 'lot';              // 저장된 seed로 재현 가능한 추첨
+  | 'age_younger'          // 나이 어린 선수 먼저 (출생 연도: 관리자만 보는 비공개 값)
+  | 'age_older'            // 나이 많은 선수 먼저
+  | 'admin_decision'       // 관리자 결정 (기록된 결정이 없으면 여기서 멈추고 미해결)
+  | 'lot';                 // 저장된 seed로 재현 가능한 추첨
 
 export const TIEBREAK_CRITERIA: readonly TiebreakCriterion[] = [
-  'points', 'wins', 'head_to_head', 'set_difference', 'point_difference', 'points_scored', 'set_ratio', 'point_ratio', 'lot',
+  'points', 'wins', 'win_rate', 'head_to_head', 'h2h_wins', 'h2h_set_difference', 'h2h_set_ratio', 'h2h_point_difference', 'h2h_point_ratio',
+  'set_difference', 'point_difference', 'points_scored', 'points_conceded', 'set_ratio', 'point_ratio',
+  'age_younger', 'age_older', 'admin_decision', 'lot',
 ];
 
+/** 동률자끼리만 계산하는 기준 */
+export const HEAD_TO_HEAD_CRITERIA: readonly TiebreakCriterion[] = ['head_to_head', 'h2h_wins', 'h2h_set_difference', 'h2h_set_ratio', 'h2h_point_difference', 'h2h_point_ratio'];
+/** 출생 연도가 필요한 기준 (비공개 값: 관리자 화면만 계산하고, 정한 순서는 관리자 결정으로 기록해 공개 순위표에 쓴다) */
+export const AGE_CRITERIA: readonly TiebreakCriterion[] = ['age_younger', 'age_older'];
+
+/**
+ * 동률 기준 프리셋 (실제 대회 규정에서 가져온 시작점일 뿐이다. 순서·기준은 모두 고칠 수 있다).
+ * restart = 다자 동률이 일부만 갈리면 남은 사람에게 처음부터 다시 적용(IBSA 명시), 아니면 다음 기준부터.
+ */
+export const TIEBREAK_PRESETS: Record<string, { criteria: TiebreakCriterion[]; restart: boolean; unresolved?: UnresolvedTiePolicy }> = {
+  // IBSA Guidelines 2024 풀리그: 승점 → 당사자 간 승패 → 당사자 간 세트 득실 → 당사자 간 점수 득실 → 조 전체 점수 득실 → 추첨
+  ibsa_round_robin: { criteria: ['points', 'h2h_wins', 'h2h_set_difference', 'h2h_point_difference', 'point_difference', 'lot'], restart: true, unresolved: 'lot' },
+  // IBSA Guidelines 2024 다단계: 조 전체 기준 없음
+  ibsa_multi_stage: { criteria: ['points', 'h2h_wins', 'h2h_set_difference', 'h2h_point_difference', 'lot'], restart: true, unresolved: 'lot' },
+  // EC 2020 System of Play: 당사자 간 점수 득실 없음, 조 전체 세트 → 점수
+  ec2020: { criteria: ['points', 'h2h_wins', 'h2h_set_difference', 'set_difference', 'point_difference', 'lot'], restart: true, unresolved: 'lot' },
+  // 독일 SVD Turnierordnung: 승리 수 → 직접 비교 → 동률자 간 세트·점수 → 전체 세트·점수 → 추첨
+  svd: { criteria: ['wins', 'h2h_wins', 'h2h_set_difference', 'h2h_point_difference', 'set_difference', 'point_difference', 'lot'], restart: true, unresolved: 'lot' },
+  // Bologna 2025: 승점 → 당사자 간 승패 → 당사자 간 세트 → 점수 득실 → 조 전체 최다 득점 → 나이(어린 선수)
+  bologna: { criteria: ['points', 'h2h_wins', 'h2h_set_difference', 'h2h_point_difference', 'points_scored', 'age_younger'], restart: true },
+  // 대한장애인쇼다운협회 제45회 전국체전·대제전: 승점 → 세트 득실 → 골 득실 → 동점자 승자승 (승자승이 맨 뒤)
+  kbsa: { criteria: ['points', 'set_difference', 'point_difference', 'h2h_wins'], restart: false },
+  // 2021 제2회 WILL-CUP: 승률 → 세트 득실 → 골 득실 → 다득점
+  willcup2021: { criteria: ['win_rate', 'set_difference', 'point_difference', 'points_scored'], restart: false },
+  // 2020 제2회 우리다운 리그컵: 승률 → 동률 그룹 내 경기 결과 → 동률 그룹 내 세트 득실 → 전체 세트 득실
+  leaguecup2020: { criteria: ['win_rate', 'h2h_wins', 'h2h_set_difference', 'set_difference'], restart: false },
+};
+export const TIEBREAK_PRESET_ORDER: readonly string[] = ['ibsa_round_robin', 'ibsa_multi_stage', 'ec2020', 'svd', 'bologna', 'kbsa', 'willcup2021', 'leaguecup2020'];
+
+/**
+ * 승점 체계 (M1c)
+ * - match: 이기면 win, 지면 loss (기본: 1/0)
+ * - by_sets: 세트 스코어별. 완승 win, 결정 세트까지 간 승리 winDecider, 결정 세트 패배 lossDecider, 완패 loss.
+ *   예) EC 2008 4/3/1/0 (2:0 4, 2:1 3, 1:2 1, 0:2 0), 팀 리그 3/2/1/0 (3:0·3:1 3, 3:2 2, 2:3 1, 1:3·0:3 0).
+ *   bySetScore로 세트 스코어마다 직접 정할 수도 있다(키 "이긴 세트-진 세트", 예 "3-1": 3). 표에 없으면 위 값.
+ * - per_set: 이긴 세트 하나에 perSet점 (showdown-turnier '1 Satz = 1 Punkt').
+ * 부전승·부전패(기권·불참·실격)는 체계와 상관없이 walkoverWin / forfeitLoss(-1 같은 음수 가능), 쌍방 불참은 둘 다 doubleForfeit.
+ */
+export type PointsSystem = 'match' | 'by_sets' | 'per_set';
+export const POINTS_SYSTEMS: readonly PointsSystem[] = ['match', 'by_sets', 'per_set'];
+
 export interface StandingsPoints {
+  system: PointsSystem;
   win: number;
   draw: number;
   loss: number;
+  /** by_sets: 결정 세트까지 간 승리 (3세트제 2:1, 5세트제 3:2) */
+  winDecider: number;
+  /** by_sets: 결정 세트까지 간 패배 (1:2, 2:3) */
+  lossDecider: number;
+  /** by_sets: 세트 스코어별 점수 ("2-0": 4). 없으면 위 값 */
+  bySetScore?: Record<string, number>;
+  /** per_set: 이긴 세트 하나의 점수 */
+  perSet: number;
   /** 부전승(기권승·BYE)의 승점 */
   walkoverWin: number;
-  /** 부전패(기권·불참)의 승점 */
+  /** 부전패(기권·불참·실격)의 승점 (예: 0 또는 -1) */
   forfeitLoss: number;
+  /** 쌍방 불참(둘 다 부전패)의 양쪽 승점 */
+  doubleForfeit: number;
+}
+
+/** 승점 체계 프리셋 (시작점일 뿐, 모든 값을 고칠 수 있다) */
+export const POINTS_PRESETS: Record<string, Partial<StandingsPoints>> = {
+  win_loss: { system: 'match', win: 1, draw: 0, loss: 0, walkoverWin: 1, forfeitLoss: 0, doubleForfeit: 0 },
+  three_one_zero: { system: 'match', win: 3, draw: 1, loss: 0, walkoverWin: 3, forfeitLoss: 0, doubleForfeit: 0 },
+  ec2008: { system: 'by_sets', win: 4, winDecider: 3, lossDecider: 1, loss: 0, draw: 0, walkoverWin: 4, forfeitLoss: 0, doubleForfeit: 0 },
+  team_league: { system: 'by_sets', win: 3, winDecider: 2, lossDecider: 1, loss: 0, draw: 0, walkoverWin: 3, forfeitLoss: 0, doubleForfeit: 0 },
+  per_set: { system: 'per_set', perSet: 1, win: 0, loss: 0, draw: 0, walkoverWin: 2, forfeitLoss: 0, doubleForfeit: 0 },
+};
+export const POINTS_PRESET_ORDER: readonly string[] = ['win_loss', 'three_one_zero', 'ec2008', 'team_league', 'per_set'];
+
+/**
+ * 한 경기에서 한쪽이 얻는 승점 (부전승·쌍방 불참 제외). setsFor/setsAgainst = 그 쪽이 이긴/진 세트, setsToWin = 이겨야 하는 세트 수.
+ */
+export function matchStandingsPoints(sp: StandingsPoints, outcome: 'win' | 'loss' | 'draw', setsFor: number, setsAgainst: number, setsToWin: number): number {
+  if (outcome === 'draw') return sp.draw;
+  if (sp.system === 'per_set') return setsFor * sp.perSet + (outcome === 'win' ? sp.win : sp.loss);
+  if (sp.system === 'by_sets') {
+    const table = sp.bySetScore?.[`${setsFor}-${setsAgainst}`];
+    if (typeof table === 'number' && Number.isFinite(table)) return table;
+    // 결정 세트까지 갔는가: 진 쪽이 이겨야 하는 세트 수 - 1만큼 땄다 (1세트제는 결정 세트 구분 없음)
+    const decider = setsToWin > 1 && Math.min(setsFor, setsAgainst) >= setsToWin - 1;
+    if (outcome === 'win') return decider ? sp.winDecider : sp.win;
+    return decider ? sp.lossDecider : sp.loss;
+  }
+  return outcome === 'win' ? sp.win : sp.loss;
 }
 
 export interface WalkoverRules {
@@ -212,12 +323,15 @@ export interface RoundScoringRule {
 }
 
 /**
- * 경기 포기(기권) 처리 (IBSA 구분)
- * - keep_played: 경기 포기 — 이미 얻은 점수·세트는 남기고, 진행 중 세트는 상대에게, 남은 세트는 0:목표 점수.
+ * 경기 포기(부상 기권) 처리 (IBSA 구분). 실격(규정 위반)은 이 설정과 상관없이 항상 모든 세트 목표 점수:0이고
+ * 얻은 점수는 지운다(walkover.buildDisqualificationSets).
+ * - keep_played: 경기 포기 — 이미 얻은 점수·세트는 남기고, 진행 중 세트는 상대에게, 남은 세트는 0:목표 점수 (IBSA 11:5, 7:11, 0:11).
+ * - keep_sets: 이긴 세트만 남기고 진행 중 세트부터는 0:목표 점수 (리그컵: 1세트 승리 후 2세트 중 기권 → 1:2 패, 그 밖 0:2 패).
  * - as_walkover: 규정 불이행 패처럼 처리 — 얻은 점수를 지우고 모든 세트를 부전승 점수로 기록.
  * - as_recorded: 기록된 점수를 그대로 두고 기권한 쪽의 패로만 처리.
  */
-export type RetirementMode = 'keep_played' | 'as_walkover' | 'as_recorded';
+export type RetirementMode = 'keep_played' | 'keep_sets' | 'as_walkover' | 'as_recorded';
+export const RETIREMENT_MODES: readonly RetirementMode[] = ['keep_played', 'keep_sets', 'as_walkover', 'as_recorded'];
 
 export interface RetirementRules {
   mode: RetirementMode;
@@ -234,6 +348,30 @@ export interface PlacementScoringRule {
   team?: Partial<ScoringRuleSet>;
 }
 
+/**
+ * 경기별 점수 규칙 (M1c, "이 경기만 다르게"). 키가 대상이다.
+ * - 'final' = 결승, 'third_place' = 3/4위 결정전
+ * - 'key:<matchKey>' = 흐름 토너먼트 경기 키 (예: key:R2-M1. 그 경기가 속한 단계 규칙에 둔다)
+ * - 'id:<경기 ID>' = 경기 하나
+ * 우선순위(낮음 → 높음): 단계 → 순위결정전/라운드 → 경기 종류(결승·3/4위) → 경기 키 → 경기 ID → match.appliedScoringRules
+ */
+export interface MatchScoringRule {
+  individual?: Partial<ScoringRuleSet>;
+  team?: Partial<ScoringRuleSet>;
+}
+export const MATCH_TYPE_TARGETS = ['final', 'third_place'] as const;
+export type MatchTypeTarget = (typeof MATCH_TYPE_TARGETS)[number];
+
+/**
+ * 조(풀리그)에서 불참(DNP)한 선수 처리 (M1c)
+ * - forfeit: 조에 남기고 그 선수의 남은 경기를 모두 부전패로 기록한다 (IBSA 가이드라인 "Absent players will be inserted … lose their matches by default")
+ * - remove: 조에서 빼고 그 선수의 조 경기를 모두 무효로 한다 (조 순위표에서 사라진다)
+ * 토너먼트 경기는 어느 쪽이든 부전패(상대 부전승)다. 최종 순위에서는 어느 쪽이든 빠진다(순위 없음).
+ */
+export type DnpGroupPolicy = 'forfeit' | 'remove';
+export const DNP_GROUP_POLICIES: readonly DnpGroupPolicy[] = ['forfeit', 'remove'];
+export interface DnpRules { groupPolicy: DnpGroupPolicy }
+
 export interface CompetitionRules {
   presetId: string;
   scoring: Record<MatchKind, ScoringRuleSet>;
@@ -241,12 +379,15 @@ export interface CompetitionRules {
   roundScoring: RoundScoringRule | null;
   /** 순위결정전 점수 규칙. null이면 없음. */
   placementScoring: PlacementScoringRule | null;
+  /** 경기별 점수 규칙 (대상 키 → 부분 점수 규칙). 빈 객체면 없음. */
+  matchScoring: Record<string, MatchScoringRule>;
   standingsPoints: StandingsPoints;
   walkover: WalkoverRules;
   tiebreak: TiebreakRules;
   finalRanking: FinalRankingRules;
   qualification: QualificationRules;
   retirement: RetirementRules;
+  dnp: DnpRules;
   schedule: ScheduleRules;
   /** 단체전 운영 규칙: 명단 인원, 혼성·구성, 교체 (shared/rules/teamComposition.ts, M0h) */
   teamComposition: TeamCompositionRules;
@@ -262,12 +403,15 @@ export interface CompetitionRulesInput {
   /** fromRound 0 = 상위 단계의 라운드별 규칙을 끈다 (Firebase는 null을 저장하지 못하므로) */
   roundScoring?: RoundScoringRule;
   placementScoring?: PlacementScoringRule;
+  /** 대상 키 → 부분 점수 규칙. 대상 값을 0으로 두면 상위 층의 그 경기 규칙을 지운다 (Firebase는 null을 저장하지 못한다). */
+  matchScoring?: Record<string, MatchScoringRule | 0>;
   standingsPoints?: Partial<StandingsPoints>;
   walkover?: Partial<WalkoverRules>;
   tiebreak?: Partial<TiebreakRules>;
   finalRanking?: Partial<FinalRankingRules>;
   qualification?: Partial<QualificationRules>;
   retirement?: Partial<RetirementRules>;
+  dnp?: Partial<DnpRules>;
   schedule?: Partial<ScheduleRules>;
   /** composition은 { visuallyImpaired: 0, sighted: 0 }으로 상위 값을 끈다 (Firebase는 null을 저장하지 못한다) */
   teamComposition?: Partial<TeamCompositionRules>;
@@ -298,6 +442,10 @@ export interface MatchScoringLike {
   /** 라운드 이름 ("8강", "4강", "결승", "3/4위 결정전"): 라운드별 점수 규칙에 쓴다 */
   roundLabel?: unknown;
   bracketRound?: unknown;
+  /** 흐름 토너먼트 경기 키: 경기별 점수 규칙 key:<matchKey> */
+  matchKey?: unknown;
+  /** 경기 ID: 경기별 점수 규칙 id:<ID> */
+  id?: unknown;
 }
 
 // ===== 기본값 =====
@@ -316,7 +464,8 @@ export const DEFAULT_COMPETITION_RULES: CompetitionRules = {
   scoring: { individual: DEFAULT_INDIVIDUAL_SCORING, team: DEFAULT_TEAM_SCORING },
   roundScoring: null,
   placementScoring: null,
-  standingsPoints: { win: 1, draw: 0, loss: 0, walkoverWin: 1, forfeitLoss: 0 },
+  matchScoring: {},
+  standingsPoints: { system: 'match', win: 1, draw: 0, loss: 0, winDecider: 1, lossDecider: 0, perSet: 1, walkoverWin: 1, forfeitLoss: 0, doubleForfeit: 0 },
   walkover: { setScore: null, byeCountsAsWalkover: true, countInStandings: true, countInPlayerStats: true },
   tiebreak: { criteria: DEFAULT_TIEBREAK_CRITERIA, headToHeadMode: 'recursive', unresolved: 'admin_decision' },
   finalRanking: {
@@ -325,6 +474,7 @@ export const DEFAULT_COMPETITION_RULES: CompetitionRules = {
   },
   qualification: { perGroup: 2, wildcards: 0, avoidSameGroupFirstRound: true },
   retirement: { mode: 'keep_played' },
+  dnp: { groupPolicy: 'forfeit' },
   schedule: { minRestMinutes: 30 },
   teamComposition: DEFAULT_TEAM_COMPOSITION,
   ibsaSanctioned: false,
@@ -507,12 +657,14 @@ export function applyRulesLayer(base: CompetitionRules, layer: unknown): Competi
   const out: CompetitionRules = {
     ...base,
     scoring: { ...base.scoring },
-    standingsPoints: { ...base.standingsPoints },
+    matchScoring: { ...base.matchScoring },
+    standingsPoints: { ...base.standingsPoints, ...(base.standingsPoints.bySetScore ? { bySetScore: { ...base.standingsPoints.bySetScore } } : {}) },
     walkover: { ...base.walkover },
     tiebreak: { ...base.tiebreak },
     finalRanking: { ...base.finalRanking },
     qualification: { ...base.qualification },
     retirement: { ...base.retirement },
+    dnp: { ...base.dnp },
     schedule: { ...base.schedule },
     teamComposition: { ...base.teamComposition },
     tiebreakDecisions: { ...base.tiebreakDecisions },
@@ -547,11 +699,37 @@ export function applyRulesLayer(base: CompetitionRules, layer: unknown): Competi
     };
     out.placementScoring = next.individual || next.team ? next : null;
   }
+  if (isObject(layer.matchScoring)) {
+    const next: Record<string, MatchScoringRule> = { ...out.matchScoring };
+    for (const [key, raw] of Object.entries(layer.matchScoring)) {
+      if (!isMatchScoringTarget(key)) continue;
+      // 0 / 빈 값 = 상위 층의 이 경기 규칙을 지운다
+      if (!isObject(raw)) { delete next[key]; continue; }
+      const ind = cleanScoringPartial(raw.individual);
+      const team = cleanScoringPartial(raw.team);
+      if (!ind && !team) { delete next[key]; continue; }
+      next[key] = { ...(ind ? { individual: ind } : {}), ...(team ? { team } : {}) };
+    }
+    out.matchScoring = next;
+  }
   if (isObject(layer.standingsPoints)) {
     const sp = layer.standingsPoints;
-    for (const k of ['win', 'draw', 'loss', 'walkoverWin', 'forfeitLoss'] as const) {
+    out.standingsPoints.system = pickEnum(sp.system, POINTS_SYSTEMS, out.standingsPoints.system);
+    for (const k of ['win', 'draw', 'loss', 'winDecider', 'lossDecider', 'perSet', 'walkoverWin', 'forfeitLoss', 'doubleForfeit'] as const) {
       const n = finiteNum(sp[k]);
       if (n !== undefined) out.standingsPoints[k] = n;
+    }
+    // 세트 스코어별 표: 빈 값("" 또는 {})이면 지운다. 키는 "이긴 세트-진 세트"
+    if ('bySetScore' in sp) {
+      const table: Record<string, number> = {};
+      if (isObject(sp.bySetScore)) {
+        for (const [k, v] of Object.entries(sp.bySetScore)) {
+          const n = finiteNum(v);
+          if (/^\d{1,2}-\d{1,2}$/.test(k) && n !== undefined) table[k] = n;
+        }
+      }
+      if (Object.keys(table).length > 0) out.standingsPoints.bySetScore = table;
+      else delete out.standingsPoints.bySetScore;
     }
   }
   if (isObject(layer.walkover)) {
@@ -594,7 +772,10 @@ export function applyRulesLayer(base: CompetitionRules, layer: unknown): Competi
     out.qualification.avoidSameGroupFirstRound = pickBool(q.avoidSameGroupFirstRound, out.qualification.avoidSameGroupFirstRound);
   }
   if (isObject(layer.retirement)) {
-    out.retirement.mode = pickEnum(layer.retirement.mode, ['keep_played', 'as_walkover', 'as_recorded'] as const, out.retirement.mode);
+    out.retirement.mode = pickEnum(layer.retirement.mode, RETIREMENT_MODES, out.retirement.mode);
+  }
+  if (isObject(layer.dnp)) {
+    out.dnp.groupPolicy = pickEnum(layer.dnp.groupPolicy, DNP_GROUP_POLICIES, out.dnp.groupPolicy);
   }
   if (isObject(layer.schedule)) {
     const rest = finiteNum(layer.schedule.minRestMinutes);
@@ -744,15 +925,43 @@ export function resolveMatchScoring(match: MatchScoringLike, tournament: Tournam
   if (applied) return applied;
   const rules = resolveCompetitionRules(tournament, match.stageId);
   const kind = matchKindOf(match.type);
-  const base = rules.scoring[kind];
-  if (rules.placementScoring && isPlacementMatch(match)) {
-    return mergeScoringPartial(base, rules.placementScoring[kind]);
-  }
+  let out = rules.scoring[kind];
   const size = matchRoundSize(match);
-  if (rules.roundScoring && size !== null && size <= rules.roundScoring.fromRound) {
-    return mergeScoringPartial(base, rules.roundScoring[kind]);
+  if (rules.placementScoring && isPlacementMatch(match)) {
+    out = mergeScoringPartial(out, rules.placementScoring[kind]);
+  } else if (rules.roundScoring && size !== null && size <= rules.roundScoring.fromRound) {
+    out = mergeScoringPartial(out, rules.roundScoring[kind]);
   }
-  return base;
+  // 경기별 규칙 (결승·3/4위 → 경기 키 → 경기 ID 순으로 덮는다)
+  for (const target of matchScoringTargetsOf(match)) {
+    const part = rules.matchScoring[target]?.[kind];
+    if (part) out = mergeScoringPartial(out, part);
+  }
+  return out;
+}
+
+/** 경기별 점수 규칙 대상 키인가 ('final', 'third_place', 'key:…', 'id:…') */
+export function isMatchScoringTarget(key: string): boolean {
+  return (MATCH_TYPE_TARGETS as readonly string[]).includes(key) || /^(key|id):[^.#$/[\]]+$/.test(key);
+}
+
+/** 결승·3/4위 결정전 구분 (라운드 이름·3/4위 하위 스테이지). 다른 경기는 null. */
+export function matchTypeTargetOf(match: Pick<MatchScoringLike, 'stageId' | 'roundLabel' | 'bracketRound'>): MatchTypeTarget | null {
+  const sid = typeof match.stageId === 'string' ? match.stageId : '';
+  const labels = [match.bracketRound, match.roundLabel].filter((x): x is string => typeof x === 'string').map(x => x.trim());
+  if (/_3rd$/.test(sid) || labels.some(l => l.startsWith('3/4위'))) return 'third_place';
+  if (labels.some(l => l === '결승' || /^final$/i.test(l))) return 'final';
+  return null;
+}
+
+/** 이 경기에 적용될 수 있는 경기별 규칙 대상 키 (낮은 우선순위부터) */
+export function matchScoringTargetsOf(match: MatchScoringLike): string[] {
+  const out: string[] = [];
+  const type = matchTypeTargetOf(match);
+  if (type) out.push(type);
+  if (typeof match.matchKey === 'string' && match.matchKey) out.push(`key:${match.matchKey}`);
+  if (typeof match.id === 'string' && match.id) out.push(`id:${match.id}`);
+  return out;
 }
 
 /**
@@ -870,6 +1079,12 @@ export function setWinsByRules(sets: ReadonlyArray<SetResultLike | null | undefi
     else if (w === 2) player2++;
   }
   return { player1, player2 };
+}
+
+/** 대회 전체 또는 어느 스테이지든 동률 기준에 나이(출생 연도)가 있는가 (관리자 화면의 출생 연도 입력을 보여 줄지) */
+export function usesAgeTiebreak(t: TournamentLike | null | undefined): boolean {
+  const scopes: Array<string | undefined> = [undefined, ...toList<unknown>(t?.stages).filter(isObject).map(s => (typeof s.id === 'string' ? s.id : undefined))];
+  return scopes.some(sid => resolveCompetitionRules(t, sid).tiebreak.criteria.some(c => AGE_CRITERIA.includes(c)));
 }
 
 /** 동률 결정 저장 키 (범위 + 정렬된 ID). Firebase 키에 쓸 수 없는 문자는 바꾼다. */

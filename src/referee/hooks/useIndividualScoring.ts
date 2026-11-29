@@ -17,7 +17,7 @@ import {
 import { advanceServeTurn, revertServeTurn, servesPerTurnOf, shouldChangeSidesMidSet } from '@shared/rules/serve';
 import { applyGoldenPoint, clockFrom, matchDecidedBy, startClock, stripTimeDecision } from '@shared/rules/timeLimit';
 import { useMatchClock } from './useMatchClock';
-import { clockAutoPauseReason, nextSetClockPatch, pendingTimeExpirySetEnd, planGoldenCoinToss, planTimeExpiry } from './timeLimitModel';
+import { clockAutoPauseReason, finishedSetSets, nextSetClockPatch, pendingTimeExpirySetEnd, planGoldenCoinToss, planTimeExpiry, scoringBlockedByClock } from './timeLimitModel';
 import { serverNow } from '@shared/utils/serverTime';
 import { formatTime } from '@shared/utils/locale';
 import { useNavigationGuard } from '@shared/hooks/useNavigationGuard';
@@ -396,8 +396,8 @@ export function useIndividualScoring(
       return;
     }
     const golden = goldenPhase === 'playing';
-    // 시간이 끝나 세트(경기)가 정해졌으면(골든골 아님) 더 넣지 않는다
-    if (!golden && clockFrom(match.clock)?.expired) {
+    // 시간이 끝나 세트(경기)가 정해졌으면(골든골·세트를 끝까지 하는 중 아님) 더 넣지 않는다
+    if (!golden && scoringBlockedByClock(match.clock)) {
       const msg = t('common.matchClock.scoringBlockedExpired');
       setLastAction(`⚠️ ${msg}`);
       setAnnouncement(msg);
@@ -486,7 +486,8 @@ export function useIndividualScoring(
       cs.winnerId = setWinner === 1 ? (match.player1Id ?? 'player1') : (match.player2Id ?? 'player2');
       sets[ci] = cs;
 
-      const matchWinner = matchWinnerByRules(sets, rules);
+      // 시간이 끝난 뒤 끝까지 한 세트(finish_set)면 세트 승수가 앞선 쪽이 경기를 이긴다
+      const matchWinner = matchWinnerByRules(finishedSetSets(match.clock, sets, ci, rules), rules);
       if (matchWinner) setTimeout(() => longWhistle(), 500); // match end whistle after score sound
 
       // Block scoring IMMEDIATELY to prevent race condition during 500ms delay
@@ -585,10 +586,10 @@ export function useIndividualScoring(
     });
     if (!plan) return;
     longWhistle();
-    if (plan.kind === 'golden_goal') {
+    if (plan.kind === 'golden_goal' || plan.kind === 'finish_set') {
       const ok = await updateMatch(plan.update);
       if (!ok) { notifyUpdateFailed(); return; }
-      const msg = t('common.matchClock.expiredTie');
+      const msg = t(plan.kind === 'finish_set' ? 'common.matchClock.expiredFinishSet' : 'common.matchClock.expiredTie');
       setLastAction(`⏱️ ${msg}`);
       setAnnouncement(msg);
       return;
@@ -598,7 +599,8 @@ export function useIndividualScoring(
     const ok = await updateMatch({ sets: plan.sets, clock: plan.clock, scoreHistory: [plan.entry, ...(match.scoreHistory ?? [])] });
     if (!ok) { notifyUpdateFailed(); return; }
     const ci = match.currentSet ?? 0;
-    const msg = timeExpiryMessage(plan.sets, ci, plan.setWinner, plan.matchWinner);
+    const base = timeExpiryMessage(plan.sets, ci, plan.setWinner, plan.matchWinner);
+    const msg = plan.goldenNextSet ? `${base} ${t('common.matchClock.goldenNextSet')}` : base;
     openTimeExpirySetEnd(ci, msg, !!plan.matchWinner);
     setLastAction(`⏱️ ${msg}`);
     setAnnouncement(msg);
@@ -643,8 +645,9 @@ export function useIndividualScoring(
   // Confirm set end
   const handleConfirmSetEnd = useCallback(async () => {
     if (!match?.sets) return;
-    const sets = [...match.sets.map(s => ({ ...s }))];
     const ci = match.currentSet ?? 0;
+    // 시간이 끝난 뒤 끝까지 한 세트(finish_set): 세트 승수가 앞서면 경기 끝, 같으면 다음 세트는 골든골(시계)
+    const sets = finishedSetSets(match.clock, match.sets.map(s => ({ ...s })), ci, rules);
 
     // 세트 끝 → 경기 완료 또는 다음 세트 (단체전과 같은 순수 함수: 코트 체인지 + 서브권 교대)
     // IBSA: 이전 세트 첫 서브의 반대 선수가 다음 세트 첫 서브

@@ -6,12 +6,22 @@ import {
   matchKindOf,
   resolveCompetitionRules,
   resolveMatchScoring,
+  type RetirementMode,
   type ScoringRuleSet,
 } from '@shared/rules/competitionRules';
 import { overriddenPaths, draftFromTournament } from '../rules/rulesEditorModel';
+import { describePointsRules } from '@spectator/utils/rulesSentence';
 import { effectiveParticipantCount, type Action, type NewTournament, type WizardState } from './wizardModel';
 
 // ===== 헬퍼 =====
+
+/** 경기 포기 처리 방식 → 요약 문구 (규칙 편집기의 선택지와 같은 문구) */
+const RETIREMENT_LABEL_KEYS: Record<RetirementMode, string> = {
+  keep_played: 'admin.rulesEditor.walkover.retirementKeep',
+  keep_sets: 'admin.rulesEditor.walkover.retirementKeepSets',
+  as_walkover: 'admin.rulesEditor.walkover.retirementVoid',
+  as_recorded: 'admin.rulesEditor.walkover.retirementRecorded',
+};
 
 // Helper functions that need t() are now inside the component or receive t as param
 
@@ -409,14 +419,14 @@ export default function WizardStep5Preview({ state, doc, dispatch, onSubmit, sav
         <dl>
           <SummaryRow label={t('admin.rulesEditor.summary.preset')} value={presetLabel} />
           <SummaryRow label={t('admin.rulesEditor.summary.tiebreak')} value={tiebreakText} />
-          <SummaryRow label={t('admin.rulesEditor.summary.standings')} value={t('admin.rulesEditor.summary.standingsValue', { ...tournamentRules.standingsPoints })} />
+          <SummaryRow label={t('admin.rulesEditor.summary.standings')} value={describePointsRules(tournamentRules, t)} />
           <SummaryRow
             label={t('admin.rulesEditor.summary.walkover')}
             value={tournamentRules.walkover.setScore === null ? t('admin.rulesEditor.summary.walkoverTarget') : t('admin.rulesEditor.summary.walkoverValue', { score: tournamentRules.walkover.setScore })}
           />
           <SummaryRow
             label={t('admin.rulesEditor.summary.retirement')}
-            value={t(tournamentRules.retirement.mode === 'keep_played' ? 'admin.rulesEditor.walkover.retirementKeep' : tournamentRules.retirement.mode === 'as_walkover' ? 'admin.rulesEditor.walkover.retirementVoid' : 'admin.rulesEditor.walkover.retirementRecorded')}
+            value={t(RETIREMENT_LABEL_KEYS[tournamentRules.retirement.mode])}
           />
           {hasFinalsStage && (
             <SummaryRow

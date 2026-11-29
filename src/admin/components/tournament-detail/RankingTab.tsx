@@ -11,15 +11,17 @@ export interface RankingTabProps {
   isTeamType: boolean;
 }
 
-export default function RankingTab({ tournament, matches, isTeamType }: RankingTabProps) {
+export default function RankingTab({ tournament, matches: allMatches, isTeamType }: RankingTabProps) {
   const { t } = useTranslation();
   const [copySuccess, setCopySuccess] = useState(false);
+  // 무효 경기(불참 remove 정책)는 경기 수·통계·결과 목록에서 뺀다 (순위 계산은 규칙 모듈이 따로 무효 경기를 뺀다)
+  const matches = allMatches.filter(m => m.voided !== true);
   const completedMatches = matches.filter(m => m.status === 'completed');
 
 
   // 최종 순위는 총 승수가 아니라 대진 결과(결승 → 3/4위전 → 순위결정전 → 라운드)로, 대진이 없으면 순위표 + 동률 규칙으로 정한다.
   // 모두 대회 규칙(tournament.rules 등)에서 계산하므로 규칙을 바꾸면 바로 다시 계산된다. 정해지지 않은 순위는 '—'.
-  const rows: FinalRankingRow[] = finalRankingRows(matches, tournament);
+  const rows: FinalRankingRow[] = finalRankingRows(allMatches, tournament);
   const placeLabel = (r: FinalRankingRow): string => {
     if (r.place === null) return r.unranked ? unrankedLabel(r.unranked, t) : '\u2014';
     return r.joint ? t('common.competitionRules.jointPlace', { place: r.place }) : String(r.place);
@@ -35,7 +37,7 @@ export default function RankingTab({ tournament, matches, isTeamType }: RankingT
   const formatDiff = (val: number) => val > 0 ? `+${val}` : `${val}`;
 
   const handleExportCSV = () => {
-    const csv = exportResultsCSV(tournament as Parameters<typeof exportResultsCSV>[0], matches, [], [], t);
+    const csv = exportResultsCSV(tournament as Parameters<typeof exportResultsCSV>[0], allMatches, [], [], t);
     const filename = `${tournament.name}_${t('admin.tournamentDetail.tabs.ranking')}_${tournament.date || 'export'}.csv`;
     downloadCSV(csv, filename);
   };

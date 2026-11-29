@@ -241,7 +241,7 @@ export function liveOverview(rows: ReadonlyArray<ScheduleRow>, now: number, opts
   const live = rows.filter(r => r.match.status === 'in_progress');
   const upcoming = nextMatchRows(rows, now).filter(r => r.time.at! <= now + soon).slice(0, max);
   const recent = rows
-    .filter(r => r.match.status === 'completed' && typeof r.match.updatedAt === 'number' && now - r.match.updatedAt <= recentMs && r.match.updatedAt <= now + 60_000)
+    .filter(r => r.match.status === 'completed' && r.match.voided !== true && typeof r.match.updatedAt === 'number' && now - r.match.updatedAt <= recentMs && r.match.updatedAt <= now + 60_000)
     .sort((a, b) => (b.match.updatedAt ?? 0) - (a.match.updatedAt ?? 0))
     .slice(0, max);
   return { live, upcoming, recent };
