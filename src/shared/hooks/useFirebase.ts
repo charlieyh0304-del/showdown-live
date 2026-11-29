@@ -17,6 +17,7 @@ import {
   type WriteResult,
 } from '../utils/dataWrites';
 import { lineupFrom, lineupPath, type LineupSide, type TeamLineup } from '../rules/teamComposition';
+import { auditRowsFrom, type AuditRow } from '../utils/auditLog';
 
 /** matches/{tid} 아래에 쓸 새 경기 키 (쓰기 없음, 오프라인에서도 동작) */
 export function newMatchKey(tournamentId: string): string {
@@ -1078,4 +1079,27 @@ export function useFavorites() {
   }, []);
 
   return { favoriteIds, favorites, toggleFavorite, isFavorite, getFavoriteName, updateFavoriteName };
+}
+
+// ===== 챗봇 변경 기록 (M0i) =====
+/** auditLog/{tid}의 최근 limit개 (관리자만 읽기). enabled가 false면 구독하지 않는다(패널을 열 때만 읽는다). */
+export function useAuditLog(tournamentId: string | null, limit: number, enabled: boolean) {
+  const [rows, setRows] = useState<AuditRow[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    if (!tournamentId || !enabled) return;
+    setLoading(true);
+    setFailed(false);
+    const q = query(ref(database, `auditLog/${tournamentId}`), limitToLast(limit));
+    const unsub = onValue(q, snap => {
+      setRows(auditRowsFrom(snap.val()));
+      setLoading(false);
+    }, () => {
+      setFailed(true);
+      setLoading(false);
+    });
+    return () => unsub();
+  }, [tournamentId, limit, enabled]);
+  return { rows, loading, failed };
 }

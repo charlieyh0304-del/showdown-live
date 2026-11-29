@@ -8,6 +8,7 @@ import { resolveCompetitionRules } from '@shared/rules/competitionRules';
 import { usesFlow } from '@shared/rules/progression';
 import { marksFromQualification, splitQualificationTies } from '@shared/utils/ranking';
 import { isByeMatch } from '@shared/rules/walkover';
+import { bracketSlotUpdate, byeRealSide } from '@shared/rules/adminOps';
 import { findDuplicateSlot } from '@shared/rules/seeding';
 import TieDecisionPanel from './TieDecisionPanel';
 import { newMatchKey } from '@shared/hooks/useFirebase';
@@ -27,10 +28,6 @@ function hasSourceLinks(m: Match): boolean {
   return !!(m.sourceMatch1 || m.sourceMatch2 || m.sourceMatch1Id || m.sourceMatch2Id);
 }
 
-/** BYE 경기에서 실제 선수가 들어가는 쪽 (서버 생성 BYE는 'BYE' ID의 반대쪽, 클라이언트 생성은 항상 1번) */
-function byeRealSide(m: Match): 'player1' | 'player2' {
-  return (m.player1Id || m.team1Id) === 'BYE' ? 'player2' : 'player1';
-}
 
 export interface FinalsSectionProps {
   tournament: Tournament;
@@ -258,29 +255,12 @@ export default function FinalsSection({
     return name;
   };
 
-  const slotData = (slot: 'player1' | 'player2', newId: string): MatchUpdate => {
-    const name = idToName.get(newId) || newId;
-    const player: MatchUpdate = slot === 'player1' ? { player1Id: newId, player1Name: name } : { player2Id: newId, player2Name: name };
-    // 팀전 본선 골격은 team{N}*와 player{N}*를 함께 갖는다: 둘 다 바꿔야 옛 값이 표시/진출되지 않는다
-    if (!isTeamType) return player;
-    return { ...player, ...(slot === 'player1' ? { team1Id: newId, team1Name: name } : { team2Id: newId, team2Name: name }) };
-  };
-
   /**
-   * BYE 경기에 실제 선수를 배정하면 바로 부전승 완료로 표시한다(가짜 점수 없음).
-   * 완료로 바뀌면 서버 진출 트리거가 다음 라운드에 그 선수를 채운다. 선수를 비우면 다시 대기로 돌린다.
+   * 자리 하나 바꾸기. 팀전은 team{N}*도 함께, BYE 경기에 선수를 넣으면 바로 부전승 완료(가짜 점수 없음),
+   * 비우면 다시 대기. 쓰기 내용은 shared/rules/adminOps (챗봇 set_bracket_slot과 같은 함수).
    */
-  const byeSlotData = (m: Match, newId: string): MatchUpdate => ({
-    ...slotData(byeRealSide(m), newId),
-    status: newId ? 'completed' : 'pending',
-    winnerId: newId || null,
-    isBye: true,
-    bye: null,
-    walkover: newId ? true : null,
-    walkoverReason: newId ? 'bye' : null,
-    // 부전승 = 대회 규칙의 부전승 점수(기본 11:0 × 이겨야 하는 세트 수)
-    sets: newId ? byeSets(byeRealSide(m) === 'player1' ? 1 : 2, newId) : [createEmptySet()],
-  });
+  const slotUpdate = (m: Match, slot: 'player1' | 'player2', newId: string): MatchUpdate =>
+    bracketSlotUpdate({ ...m, isBye: isByeMatch(m) }, slot, newId, idToName.get(newId) || newId, isTeamType, byeSets, createEmptySet) as MatchUpdate;
 
   /** 1라운드 한 경기를 시드 배치 결과로 바꾸는 데이터 (BYE 여부도 다시 정한다) */
   const seededMatchData = (a: { id: string } | null, b: { id: string } | null): MatchUpdate => {
@@ -336,7 +316,7 @@ export default function FinalsSection({
   };
 
   const handleSlotChange = async (match: Match, slot: 'player1' | 'player2', newId: string) => {
-    const matchData = isByeMatch(match) ? byeSlotData(match, newId) : slotData(slot, newId);
+    const matchData = slotUpdate(match, slot, newId);
     notifyWriteOutcome(combineWriteResults([await updateMatch(match.id, matchData)]), t);
   };
 

@@ -40,6 +40,50 @@ export interface RulesUpdateInput {
   matchScoring?: unknown;
   /** 지울 경기별 규칙 대상 */
   clearMatchScoring?: unknown;
+  /** 그 밖의 모든 항목: 부분 규칙 한 겹 (관리자 '경기 규칙' 편집기와 같은 저장 모양, M0i) */
+  rules?: unknown;
+}
+
+/** 일반 규칙 패치로 바꿀 수 있는 최상위 항목 (동률 결정은 decide_tie, 프리셋 표시는 편집기 전용) */
+export const RULES_PATCH_SECTIONS = [
+  "scoring", "roundScoring", "placementScoring", "matchScoring", "standingsPoints", "walkover", "tiebreak", "finalRanking",
+  "qualification", "retirement", "dnp", "schedule", "teamComposition", "ibsaSanctioned",
+] as const;
+
+const deepEqual = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+
+function leaves(v: unknown, path: string[], out: Array<[string[], unknown]>): void {
+  if (isObject(v) && Object.keys(v).length > 0) {
+    for (const [k, x] of Object.entries(v)) leaves(x, [...path, k], out);
+  } else out.push([path, v]);
+}
+
+function at(v: unknown, path: string[]): unknown {
+  let cur = v;
+  for (const k of path) { if (!isObject(cur)) return undefined; cur = cur[k]; }
+  return cur;
+}
+
+/**
+ * 부분 규칙 한 겹(rules)을 다중 경로 쓰기로. 규칙 해석기(applyRulesLayer)가 값을 그대로 받아들이는지 항목마다 확인한다.
+ * 0·null·빈 문자열은 '상위 값 지우기' 표식으로 받는다(해석기가 지우는 항목).
+ */
+export function rulesPatchUpdate(base: string, patch: unknown): { updates: Record<string, unknown>; summary: string[] } | { error: string } {
+  if (!isObject(patch) || Object.keys(patch).length === 0) return { error: "rules는 바꿀 항목만 담은 객체입니다." };
+  for (const k of Object.keys(patch)) {
+    if (!(RULES_PATCH_SECTIONS as readonly string[]).includes(k)) return { error: `rules에서 바꿀 수 없는 항목: ${k} (가능: ${RULES_PATCH_SECTIONS.join(", ")})` };
+  }
+  const probe = applyRulesLayer(DEFAULT_COMPETITION_RULES, patch);
+  const list: Array<[string[], unknown]> = [];
+  leaves(patch, [], list);
+  const updates: Record<string, unknown> = {};
+  for (const [path, v] of list) {
+    if (path.some(k => !/^[A-Za-z0-9_:-]{1,60}$/.test(k))) return { error: `규칙 항목 이름이 올바르지 않습니다: ${path.join(".")}` };
+    const clearing = v === null || v === 0 || v === "";
+    if (!clearing && !deepEqual(at(probe, path), v)) return { error: `규칙 값 ${path.join(".")} = ${JSON.stringify(v)}을(를) 해석하지 못했습니다. 이름과 값의 형식을 확인하세요.` };
+    updates[`${base}/${path.join("/")}`] = v === "" ? null : v;
+  }
+  return { updates, summary: list.map(([p]) => p.join(".")) };
 }
 
 type Result = { updates: Record<string, unknown>; summary: string[] } | { error: string };
@@ -179,6 +223,13 @@ export function rulesLayerUpdate(cur: Record<string, unknown>, input: RulesUpdat
       out[`${base}/matchScoring/${target}`] = inherited ? 0 : null;
       summary.push(`${target} 경기 규칙 지움`);
     }
+  }
+
+  if (input.rules !== undefined) {
+    const r = rulesPatchUpdate(base, input.rules);
+    if ("error" in r) return r;
+    Object.assign(out, r.updates);
+    summary.push(...r.summary);
   }
 
   if (Object.keys(out).length === 0) return { error: "바꿀 규칙이 없습니다." };

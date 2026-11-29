@@ -1,7 +1,8 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { useParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { useChatbot, type ChatRole, type ChatMessage, type ChatAction, type LocalChatResponder } from '../hooks/useChatbot';
+import { useChatbot, confirmPreviewId, type ChatRole, type ChatMessage, type ChatAction, type LocalChatResponder } from '../hooks/useChatbot';
+import ConfirmationCard from './ConfirmationCard';
 
 const SANITIZE_CONFIG = {
   ALLOWED_TAGS: ['br', 'hr', 'table', 'thead', 'tbody', 'tr', 'td', 'th', 'ul', 'ol', 'li', 'b', 'strong', 'i', 'em', 'code', 'pre', 'p', 'span', 'div', 'h2', 'h3', 'h4'],
@@ -50,7 +51,7 @@ function formatTime(ts: number): string {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 
-function ActionBadges({ actions, toolLabels }: { actions: ChatAction[]; toolLabels: Record<string, string> }) {
+function ActionBadges({ actions, toolLabels }: { actions: ChatAction[]; toolLabels: (tool: string) => string }) {
   if (!actions || actions.length === 0) return null;
   const counts = new Map<string, number>();
   actions.forEach(a => counts.set(a.tool, (counts.get(a.tool) || 0) + 1));
@@ -60,7 +61,7 @@ function ActionBadges({ actions, toolLabels }: { actions: ChatAction[]; toolLabe
         const isWrite = !tool.startsWith('list_') && !tool.startsWith('get_');
         return (
           <span key={tool} className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium ${isWrite ? 'bg-green-900/60 text-green-300' : 'bg-gray-700/60 text-gray-400'}`}>
-            {isWrite ? '✓' : '🔍'} {toolLabels[tool] || tool}{count > 1 ? ` ×${count}` : ''}
+            {isWrite ? '✓' : '🔍'} {toolLabels(tool)}{count > 1 ? ` ×${count}` : ''}
           </span>
         );
       })}
@@ -86,7 +87,7 @@ function simpleMarkdown(text: string): string {
     .replace(/\n/g, '<br/>');
 }
 
-function MessageBubble({ msg, toolLabels, purify }: { msg: ChatMessage; toolLabels: Record<string, string>; purify: typeof import('dompurify').default | null }) {
+function MessageBubble({ msg, toolLabels, purify, busy, onResolve }: { msg: ChatMessage; toolLabels: (tool: string) => string; purify: typeof import('dompurify').default | null; busy: boolean; onResolve: (token: string, decision: 'apply' | 'cancel') => void }) {
   const isUser = msg.role === 'user';
   const canSanitize = !!purify && typeof purify.sanitize === 'function';
   const sanitizedHtml = !isUser && canSanitize
@@ -107,6 +108,9 @@ function MessageBubble({ msg, toolLabels, purify }: { msg: ChatMessage; toolLabe
           }
         </div>
         {!isUser && msg.actions && <ActionBadges actions={msg.actions} toolLabels={toolLabels} />}
+        {!isUser && msg.pendingConfirmations?.map(p => (
+          <ConfirmationCard key={p.token} p={p} label={toolLabels(p.tool)} busy={busy} onResolve={onResolve} />
+        ))}
         <div className={`text-[10px] text-gray-500 mt-0.5 ${isUser ? 'text-right' : 'text-left'}`}>{formatTime(msg.timestamp)}</div>
       </div>
     </div>
@@ -123,7 +127,7 @@ interface AiChatPanelProps {
 export default function AiChatPanel({ userRole, contextInfo, localResponder }: AiChatPanelProps) {
   const { t } = useTranslation();
   const { id: tournamentId } = useParams<{ id: string }>();
-  const { messages, isLoading, elapsedSec, sendMessage, cancelRequest, clearChat } = useChatbot(userRole, tournamentId, contextInfo, localResponder);
+  const { messages, isLoading, elapsedSec, sendMessage, cancelRequest, clearChat, resolveConfirmation } = useChatbot(userRole, tournamentId, contextInfo, localResponder);
 
   const [isOpen, setIsOpen] = useState(false);
   const [input, setInput] = useState('');
@@ -150,9 +154,12 @@ export default function AiChatPanel({ userRole, contextInfo, localResponder }: A
     }
   }, [isOpen, domPurify]);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const config = getRoleConfig(t)[userRole];
-  const toolLabels = getToolLabels(t);
+  const toolLabelMap = getToolLabels(t);
+  const toolLabels = (tool: string) => toolLabelMap[tool] || t(`common.aiChat.toolName.${tool}`, { defaultValue: tool });
 
   useEffect(() => {
     // textarea에 포커스가 있으면 스크롤하지 않음 (스크린리더 가상커서 보호)
@@ -167,6 +174,11 @@ export default function AiChatPanel({ userRole, contextInfo, localResponder }: A
     if (prevLoading.current && !isLoading && isOpen) {
       // 스크린리더 가상커서 이동 방지: setTimeout으로 지연
       setTimeout(() => {
+        // 확인이 필요한 변경이 왔으면 미리보기 문장으로 초점을 옮긴다(낭독 후 Tab → 적용/취소)
+        const last = messagesRef.current[messagesRef.current.length - 1];
+        const open = last?.role === 'assistant' ? last.pendingConfirmations?.find(p => !p.resolved && Date.now() <= p.expiresAt) : undefined;
+        const preview = open ? document.getElementById(confirmPreviewId(open.token)) : null;
+        if (preview) { preview.focus({ preventScroll: false }); return; }
         if (document.activeElement !== inputRef.current) {
           inputRef.current?.focus({ preventScroll: true });
         }
@@ -457,7 +469,7 @@ export default function AiChatPanel({ userRole, contextInfo, localResponder }: A
             </div>
           </div>
         )}
-        {messages.map((msg, i) => <MessageBubble key={i} msg={msg} toolLabels={toolLabels} purify={domPurify} />)}
+        {messages.map((msg, i) => <MessageBubble key={i} msg={msg} toolLabels={toolLabels} purify={domPurify} busy={isLoading} onResolve={resolveConfirmation} />)}
         {isLoading && (
           <div className="flex gap-2">
             <div className="flex-shrink-0 w-8 h-8 rounded-full bg-gray-700 flex items-center justify-center text-sm" aria-hidden="true">🤖</div>

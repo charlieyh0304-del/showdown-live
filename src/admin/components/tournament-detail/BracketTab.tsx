@@ -6,6 +6,7 @@ import { showConfirm } from '@shared/utils/confirm';
 import { buildGroupAssignment, calculateMatchCount, countPlayableMatches } from '@shared/utils/tournament';
 import { combineWriteResults, notifyWriteOutcome, notifyTournamentWrite, replaceStagesFor, type MatchesBulkOptions, type WriteResult } from '@shared/utils/dataWrites';
 import type { Match, MatchUpdate, Team, Player, StageGroup, Tournament } from '@shared/types';
+import { moveGroupMember } from '@shared/rules/adminOps';
 import GroupAssignmentSection from './GroupAssignmentSection';
 import FinalsSection from './FinalsSection';
 import MatchListSection from './MatchListSection';
@@ -80,15 +81,9 @@ export default function BracketTab({ tournament, matches, tournamentPlayers, tea
 
   const handleMovePlayer = async (playerId: string, fromGroupId: string, toGroupId: string) => {
     if (fromGroupId === toGroupId) return;
-    const updatedGroups = groupAssignment.map(g => {
-      if (g.id === fromGroupId) {
-        return { ...g, playerIds: (g.playerIds || []).filter(pid => pid !== playerId) };
-      }
-      if (g.id === toGroupId) {
-        return { ...g, playerIds: [...g.playerIds, playerId] };
-      }
-      return g;
-    });
+    // 조 이동은 shared/rules/adminOps (챗봇 move_group_member와 같은 함수)
+    const updatedGroups = moveGroupMember(groupAssignment, playerId, toGroupId);
+    if (!updatedGroups) return;
     setGroupAssignment(updatedGroups);
     setGroupEditWarning(true);
 

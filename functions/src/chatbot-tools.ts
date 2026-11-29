@@ -21,6 +21,11 @@ import { createTeamLeague } from "./handlers/create-team-league";
 import { createIndividualTournament } from "./handlers/create-individual-tournament";
 import { runFullSimulation } from "./handlers/run-full-simulation";
 import { setTeamRoster, submitLineup } from "./handlers/team-roster";
+import {
+  decideTie, drawRandomTeams, importGlobalPlayers, listAdvancementConflicts, listAuditLog, moveGroupMemberTool, recordMatchOutcome,
+  recordMatchResult, rescheduleMatch, resolveAdvancementConflict, setBracketSlot, setPlayerBirthYear, setSampleNames, setTopSeeds,
+} from "./handlers/admin-ops";
+import { CONFIRMABLE_TOOLS } from "./chatbot-confirm";
 import { defineStageFlow, drawGroupsTool, generateNextStage, getStageFlow, overrideFlowSlot, setFinalPlace, setStageSeeds } from "./handlers/stage-flow";
 
 // ===== Tool Definitions for Claude =====
@@ -218,6 +223,7 @@ export const TOOL_DEFINITIONS: Tool[] = [
           items: { type: "object", properties: { target: { type: "string" }, setsToWin: { type: "number" }, winScore: { type: "number" } }, required: ["target"] },
         },
         clearMatchScoring: { type: "array", items: { type: "string" }, description: "지울 경기별 규칙 대상 (예: ['final'])" },
+        rules: { type: "object", description: "관리자 '경기 규칙' 편집기의 나머지 모든 항목(부분 규칙 한 겹, 바꿀 값만). 예: {scoring:{individual:{winScore:11,setsToWin:2,minLead:2,servesPerTurn:2}}, schedule:{minRestMinutes:20}, walkover:{byeCountsAsWalkover:true}, roundScoring:{fromRound:4, individual:{setsToWin:3}}}. 규칙 해석기가 받아들이지 않는 값은 오류로 돌려준다. 동률 결정은 decide_tie" },
       },
       required: ["tournamentId"],
     },
@@ -317,6 +323,9 @@ export const TOOL_DEFINITIONS: Tool[] = [
         status: { type: "string", enum: ["pending", "in_progress", "completed"] },
         refereeId: { type: "string" },
         refereeName: { type: "string" },
+        assistantRefereeId: { type: "string", description: "부심 ID" },
+        assistantRefereeName: { type: "string" },
+        round: { type: "number", description: "경기 순서(라운드 번호). 관리자 대진 탭의 위/아래 이동" },
         winnerId: { type: "string", description: "승자 ID. 세트 점수(sets)가 규칙상 다른 승자를 가리키면 거절된다" },
         walkover: { type: "boolean", description: "부전승(불참·기권) 처리. winnerId 필수. 대회 규칙의 부전승 세트(기본 목표 점수:0 × 이겨야 하는 세트 수)와 부전승 표시가 함께 기록된다" },
         walkoverReason: { type: "string", description: "부전승 사유 (예: 불참)" },
@@ -336,7 +345,6 @@ export const TOOL_DEFINITIONS: Tool[] = [
       required: ["tournamentId", "matchId"],
     },
   },
-  /* INTERNAL - called by workflow tools
   {
     name: "generate_round_robin",
     description: "라운드로빈 대진 자동 생성. 개인전: playerIds 사용, 팀전: teamIds 사용. 대회 type을 자동 감지하여 팀전이면 팀 매치(team1Id/team2Id), 개인전이면 개인 매치(player1Id/player2Id) 생성.",
@@ -351,10 +359,8 @@ export const TOOL_DEFINITIONS: Tool[] = [
       required: ["tournamentId"],
     },
   },
-  */
 
   // --- Write: Schedule ---
-  /* INTERNAL - called by workflow tools
   {
     name: "generate_schedule",
     description: "고급 스케줄 자동 생성. 선수 최소 휴식은 앞 경기 종료(시작+경기 시간)부터 다음 경기 시작까지이며 기본은 대회 규칙(schedule.minRestMinutes, 기본 30분, 단계별)이다. 단체전은 팀원 전원에 적용. 대진 경기는 원천 경기(sourceMatch) 종료 + 휴식 이후에 배정. 점심시간 제외(breakStart/End), 일일 마감(endTime)+다음날(nextDayStartTime), 미배정만(onlyUnassigned), 스테이지 필터(stageFilter).",
@@ -376,7 +382,6 @@ export const TOOL_DEFINITIONS: Tool[] = [
       required: ["tournamentId"],
     },
   },
-  */
   /* INTERNAL - called by workflow tools
   {
     name: "simulate_matches",
@@ -394,7 +399,6 @@ export const TOOL_DEFINITIONS: Tool[] = [
     },
   },
   */
-  /* INTERNAL - called by workflow tools
   {
     name: "generate_finals",
     description: "예선 완료 후 호출. 조별 순위(대회 동률 규칙)→진출자(조당 인원 + 명시적 와일드카드)→표준 시드·같은 조 회피→전체 브라켓 + 대회 규칙이 정한 3/4위·5-8위(8강 패자 링크)·하위 순위 결정전. 팀전도 지원. 빈 슬롯은 sourceMatch 링크로 자동 진출.",
@@ -410,7 +414,6 @@ export const TOOL_DEFINITIONS: Tool[] = [
       required: ["tournamentId"],
     },
   },
-  */
   {
     name: "get_stage_flow",
     description: "다단계 대회 흐름 조회: 단계 목록·조·진출 매핑(누가 어디로 가는지), 쉬운 문장 요약, 검증 오류/경고, 단계별 자리 풀이 상태(정해짐/대기/동률 차단), 단계가 정하는 순위 범위와 현재 최종 순위. 흐름을 바꾸거나 다음 단계를 만들기 전에 먼저 호출.",
@@ -571,7 +574,7 @@ export const TOOL_DEFINITIONS: Tool[] = [
     description: "심판 정보 수정.",
     input_schema: {
       type: "object" as const,
-      properties: { refereeId: { type: "string" }, name: { type: "string" }, role: { type: "string", enum: ["main", "assistant"] } },
+      properties: { refereeId: { type: "string" }, name: { type: "string" }, role: { type: "string", enum: ["main", "assistant"] }, pin: { type: "string", description: "새 로그인 PIN(4자리 이상, 서버에서 해싱)" } },
       required: ["refereeId"],
     },
   },
@@ -605,7 +608,6 @@ export const TOOL_DEFINITIONS: Tool[] = [
       required: ["playerId"],
     },
   },
-  /* INTERNAL - called by workflow tools
   {
     name: "bulk_assign_referees",
     description: "미배정 경기에 등록된 심판을 라운드로빈으로 자동 배정. 이미 심판이 있는 경기는 건너뜀.",
@@ -615,7 +617,6 @@ export const TOOL_DEFINITIONS: Tool[] = [
       required: ["tournamentId"],
     },
   },
-  */
   {
     name: "reset_schedule",
     description: "대회의 모든 스케줄 초기화 (경기의 시간/코트 배정 제거).",
@@ -710,8 +711,9 @@ export const TOOL_DEFINITIONS: Tool[] = [
         order: { type: "array", items: { type: "string" }, description: "코트 위 선수 (서브 순서)" },
         substitutes: { type: "array", items: { type: "string" } },
         captain: { type: "string" },
+        clear: { type: "boolean", description: "true면 제출한 명단을 지운다(공개 전만, order 불필요)" },
       },
-      required: ["tournamentId", "matchId", "order"],
+      required: ["tournamentId", "matchId"],
     },
   },
   {
@@ -858,7 +860,144 @@ export const TOOL_DEFINITIONS: Tool[] = [
       required: ["tournamentId"],
     },
   },
+
+  // ===== 관리자 화면 동등성 (M0i) =====
+  {
+    name: "record_match_result",
+    description: "아무 경기의 결과 입력 또는 정정(관리자 '점수 수정'과 같다). sets = 세트별 점수 전체 [{player1Score, player2Score}] (player1 = 경기의 첫째 선수/팀). 승자는 그 경기의 유효 규칙(라운드·단계·결승만 5세트 등)으로 서버가 판정한다. reason 필수. 결과가 바뀌면 다음 경기 진출은 서버가 다시 계산하고, 이미 시작한 다음 경기는 진출 충돌로 기록된다. 항상 미리보기·확인을 거친다.",
+    input_schema: {
+      type: "object" as const,
+      properties: {
+        tournamentId: { type: "string" }, matchId: { type: "string" },
+        sets: { type: "array", items: { type: "object", properties: { player1Score: { type: "number" }, player2Score: { type: "number" }, decidedWinner: { type: "number", enum: [1, 2], description: "골든골 세트 승자(점수와 다를 때만)" } }, required: ["player1Score", "player2Score"] } },
+        reason: { type: "string", description: "입력·정정 사유 (기록에 남는다)" },
+      },
+      required: ["tournamentId", "matchId", "sets", "reason"],
+    },
+  },
+  {
+    name: "record_match_outcome",
+    description: "부전승·기권·실격·쌍방 불참 기록(관리자 부전승 창과 같다). kind: forfeit 부전승(규칙의 부전승 점수) / retired 경기 포기(대회 기권 처리 규칙대로) / disqualified 실격(모든 세트 목표 점수:0) / double_forfeit 쌍방 불참(승자 없음). winnerId 또는 winnerName(쌍방 불참은 없음), reason 필수. 항상 미리보기·확인을 거친다.",
+    input_schema: {
+      type: "object" as const,
+      properties: {
+        tournamentId: { type: "string" }, matchId: { type: "string" },
+        kind: { type: "string", enum: ["forfeit", "retired", "disqualified", "double_forfeit"] },
+        winnerId: { type: "string" }, winnerName: { type: "string" }, reason: { type: "string" },
+      },
+      required: ["tournamentId", "matchId", "kind", "reason"],
+    },
+  },
+  {
+    name: "list_advancement_conflicts",
+    description: "진출 충돌 목록: 결과가 바뀌었지만 다음 경기가 이미 시작했거나 관리자가 직접 바꿔 자동으로 고치지 않은 자리(지금 값과 와야 할 사람).",
+    input_schema: { type: "object" as const, properties: { tournamentId: { type: "string" } }, required: ["tournamentId"] },
+  },
+  {
+    name: "resolve_advancement_conflict",
+    description: "진출 충돌 하나 처리: action apply = 와야 할 사람으로 바꾸기(다음 경기가 대기 중일 때만, 확인 필요) / keep = 지금 값 유지(기록만 지움). downstreamMatchId·side는 list_advancement_conflicts 결과.",
+    input_schema: {
+      type: "object" as const,
+      properties: { tournamentId: { type: "string" }, downstreamMatchId: { type: "string" }, side: { type: "number", enum: [1, 2] }, action: { type: "string", enum: ["apply", "keep"] } },
+      required: ["tournamentId", "downstreamMatchId", "side", "action"],
+    },
+  },
+  {
+    name: "decide_tie",
+    description: "동률 규칙으로 풀리지 않은 동률의 순서를 관리자가 정한다(관리자 동률 패널과 같다). scope·ids는 get_stage_flow의 blockingTies 또는 generate_finals의 ties 그대로. order = 정한 순서(ID 또는 이름, ids 전원 한 번씩). clear:true면 결정을 지운다. 확인 필요.",
+    input_schema: {
+      type: "object" as const,
+      properties: { tournamentId: { type: "string" }, scope: { type: "string" }, ids: { type: "array", items: { type: "string" } }, order: { type: "array", items: { type: "string" } }, note: { type: "string" }, clear: { type: "boolean" } },
+      required: ["tournamentId", "scope", "ids"],
+    },
+  },
+  {
+    name: "set_bracket_slot",
+    description: "기존(흐름 아닌) 본선 대진의 자리 하나를 바꾼다(관리자 본선 배치와 같다). slot player1/player2, participantId 또는 participantName, clear:true = 빈 자리. 팀전은 팀 정보도 함께, BYE 경기에 넣으면 바로 부전승 완료. 흐름 대회의 자리는 override_flow_slot.",
+    input_schema: {
+      type: "object" as const,
+      properties: { tournamentId: { type: "string" }, matchId: { type: "string" }, slot: { type: "string", enum: ["player1", "player2"] }, participantId: { type: "string" }, participantName: { type: "string" }, clear: { type: "boolean" } },
+      required: ["tournamentId", "matchId", "slot"],
+    },
+  },
+  {
+    name: "move_group_member",
+    description: "기존 예선 조 편성에서 참가자 한 명을 다른 조로 옮긴다(조에 없으면 넣는다, 관리자 조 편집과 같다). toGroupId 또는 toGroupName. 이미 만든 조 경기는 바뀌지 않는다.",
+    input_schema: {
+      type: "object" as const,
+      properties: { tournamentId: { type: "string" }, participantId: { type: "string" }, participantName: { type: "string" }, toGroupId: { type: "string" }, toGroupName: { type: "string" } },
+      required: ["tournamentId"],
+    },
+  },
+  {
+    name: "reschedule_match",
+    description: "경기 하나의 날짜·시간·코트를 바꾼다(관리자 일정 수동 편집과 같다, 일정표도 함께). 주지 않은 값은 그대로, 빈 문자열이면 지운다. 같은 선수가 같은 시각에 다른 경기가 있으면 거절. 휴식 부족(대회 규칙 최소 휴식)·코트 겹침·이미 시작한 경기면 경고 미리보기 후 확인을 받아 옮긴다. matchDurationMinutes(기본 30)로 경기 시간.",
+    input_schema: {
+      type: "object" as const,
+      properties: { tournamentId: { type: "string" }, matchId: { type: "string" }, date: { type: "string", description: "YYYY-MM-DD" }, time: { type: "string", description: "HH:MM" }, courtId: { type: "string" }, courtName: { type: "string" }, matchDurationMinutes: { type: "number" } },
+      required: ["tournamentId", "matchId"],
+    },
+  },
+  {
+    name: "set_top_seeds",
+    description: "탑시드 지정(관리자 선수 탭 탑시드와 같다, 조 편성·본선 시드에 쓰인다). seeds 순서 = 시드 번호 [{participantId 또는 name, position?}]. clear:true면 모두 지움. 흐름 단계의 시드는 set_stage_seeds.",
+    input_schema: {
+      type: "object" as const,
+      properties: { tournamentId: { type: "string" }, seeds: { type: "array", items: { type: "object", properties: { participantId: { type: "string" }, name: { type: "string" }, position: { type: "number" } } } }, clear: { type: "boolean" } },
+      required: ["tournamentId"],
+    },
+  },
+  {
+    name: "set_player_birth_year",
+    description: "선수 출생 연도(나이 동률 기준용, 관리자만 볼 수 있는 비공개 정보). birthYear 0이면 지움. 결과에 연도를 다시 말하지 않는다.",
+    input_schema: {
+      type: "object" as const,
+      properties: { tournamentId: { type: "string" }, playerId: { type: "string" }, playerName: { type: "string" }, birthYear: { type: "number", description: "출생 연도 (0 = 지움)" } },
+      required: ["tournamentId", "birthYear"],
+    },
+  },
+  {
+    name: "import_global_players",
+    description: "전체 선수 명단에서 대회 선수로 불러온다(관리자 '전체 선수에서 가져오기'). playerIds 또는 names.",
+    input_schema: {
+      type: "object" as const,
+      properties: { tournamentId: { type: "string" }, playerIds: { type: "array", items: { type: "string" } }, names: { type: "array", items: { type: "string" } } },
+      required: ["tournamentId"],
+    },
+  },
+  {
+    name: "draw_random_teams",
+    description: "대회 선수로 랜덤 팀을 추첨한다(관리자 '랜덤 팀 생성', 성별 비율 규칙 반영, seed로 재현). 기존 팀은 바뀐다(있으면 확인 필요). teamSize 기본 = 대회 팀 규칙.",
+    input_schema: {
+      type: "object" as const,
+      properties: { tournamentId: { type: "string" }, teamSize: { type: "number" }, seed: { type: "string" } },
+      required: ["tournamentId"],
+    },
+  },
+  {
+    name: "set_sample_names",
+    description: "시뮬레이션용 예시 이름 목록 저장(관리자 설정). players·referees 이름 배열, 주지 않은 목록은 그대로.",
+    input_schema: {
+      type: "object" as const,
+      properties: { players: { type: "array", items: { type: "string" } }, referees: { type: "array", items: { type: "string" } } },
+    },
+  },
+  {
+    name: "list_audit_log",
+    description: "최근 변경 기록(챗봇으로 바꾼 것: 언제, 어떤 도구, 무엇을, 결과). tournamentId 없으면 대회 밖(코트·심판 등) 기록. limit 기본 20.",
+    input_schema: { type: "object" as const, properties: { tournamentId: { type: "string" }, limit: { type: "number" } } },
+  },
 ];
+
+// 미리보기·확인을 거칠 수 있는 도구에 confirmToken 인자를 붙인다 (chatbot-dispatch.ts가 검사한다)
+for (const t of TOOL_DEFINITIONS) {
+  if (!CONFIRMABLE_TOOLS.includes(t.name)) continue;
+  const schema = t.input_schema as { properties?: Record<string, unknown> };
+  schema.properties = {
+    ...(schema.properties ?? {}),
+    confirmToken: { type: "string", description: "미리보기(needsConfirmation) 뒤 사용자가 적용하라고 했을 때만: 받은 토큰과 같은 인자로 다시 호출" },
+  };
+}
 
 // ===== Tool Executor =====
 
@@ -1050,6 +1189,22 @@ export async function executeTool(
 
       case "submit_lineup":
         return await submitLineup(input);
+
+      // ===== 관리자 화면 동등성 (M0i) =====
+      case "record_match_result": return await recordMatchResult(input);
+      case "record_match_outcome": return await recordMatchOutcome(input);
+      case "list_advancement_conflicts": return await listAdvancementConflicts(input);
+      case "resolve_advancement_conflict": return await resolveAdvancementConflict(input);
+      case "decide_tie": return await decideTie(input);
+      case "set_bracket_slot": return await setBracketSlot(input);
+      case "move_group_member": return await moveGroupMemberTool(input);
+      case "reschedule_match": return await rescheduleMatch(input);
+      case "set_top_seeds": return await setTopSeeds(input);
+      case "set_player_birth_year": return await setPlayerBirthYear(input);
+      case "import_global_players": return await importGlobalPlayers(input);
+      case "draw_random_teams": return await drawRandomTeams(input);
+      case "set_sample_names": return await setSampleNames(input);
+      case "list_audit_log": return await listAuditLog(input);
 
       // ===== 워크플로우 핸들러 =====
 

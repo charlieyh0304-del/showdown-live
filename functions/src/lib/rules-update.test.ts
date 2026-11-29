@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { rulesLayerUpdate } from "./rules-update";
+import { rulesLayerUpdate, rulesPatchUpdate } from "./rules-update";
 import {
   DNP_GROUP_POLICIES,
   RETIREMENT_MODES,
@@ -106,5 +106,27 @@ describe("update_rules (chatbot rule tool, M1c)", () => {
       expect(block).toContain(`"${v}"`);
     }
     expect(src).toContain('case "update_rules"');
+  });
+});
+
+describe("update_rules rules patch (M0i: 편집기의 나머지 항목)", () => {
+  const tour = { type: "individual", stages: [{ id: "f", name: "본선", type: "finals" }] };
+  it("writes accepted leaves at tournament or stage level", () => {
+    const r = rulesLayerUpdate(tour, { rules: { scoring: { individual: { winScore: 21, setsToWin: 3 } }, schedule: { minRestMinutes: 20 }, walkover: { byeCountsAsWalkover: false } } });
+    expect("updates" in r && r.updates).toEqual({
+      "rules/scoring/individual/winScore": 21, "rules/scoring/individual/setsToWin": 3,
+      "rules/schedule/minRestMinutes": 20, "rules/walkover/byeCountsAsWalkover": false,
+    });
+    const s = rulesLayerUpdate(tour, { stageId: "f", rules: { scoring: { individual: { setsToWin: 3 } } } });
+    expect("updates" in s && s.updates).toEqual({ "stages/0/rules/scoring/individual/setsToWin": 3 });
+  });
+  it("rejects unknown sections, values the resolver ignores, and bad keys", () => {
+    expect(rulesPatchUpdate("rules", { tiebreakDecisions: { x: 1 } })).toMatchObject({ error: expect.stringContaining("tiebreakDecisions") });
+    expect(rulesPatchUpdate("rules", { schedule: { minRestMinutes: "lots" } })).toMatchObject({ error: expect.stringContaining("schedule.minRestMinutes") });
+    expect(rulesPatchUpdate("rules", { scoring: { individual: { "a/b": 1 } } })).toMatchObject({ error: expect.any(String) });
+    expect(rulesPatchUpdate("rules", {})).toMatchObject({ error: expect.any(String) });
+  });
+  it("accepts 0/null as clear markers", () => {
+    expect(rulesPatchUpdate("rules", { scoring: { individual: { timeLimitMinutes: 0 } } })).toEqual({ updates: { "rules/scoring/individual/timeLimitMinutes": 0 }, summary: ["scoring.individual.timeLimitMinutes"] });
   });
 });

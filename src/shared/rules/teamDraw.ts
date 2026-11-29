@@ -39,6 +39,32 @@ export function isMale(g: unknown): boolean {
   return g === 'male' || g === '남';
 }
 
+export interface GenderShortage {
+  requiredMale: number;
+  requiredFemale: number;
+  currentMale: number;
+  currentFemale: number;
+}
+
+/**
+ * 성별 비율(genderRatio)을 채울 선수가 모자라면 그 수, 아니면 null (관리자 화면 랜덤 팀 생성 = 챗봇 draw_random_teams).
+ * 남녀가 모두 있을 때만 검사한다(한쪽만 있으면 비율을 맞출 수 없으니 추첨이 고르게 나눈다).
+ */
+export function genderShortage(
+  players: readonly DrawPlayer[],
+  teamSize: number,
+  genderRatio: { male: number; female: number } | null | undefined,
+): GenderShortage | null {
+  if (!genderRatio || !(genderRatio.male > 0 || genderRatio.female > 0)) return null;
+  const currentMale = players.filter(p => isMale(p.gender)).length;
+  const currentFemale = players.filter(p => isFemale(p.gender)).length;
+  if (currentMale === 0 || currentFemale === 0) return null;
+  const teamCount = Math.floor(players.length / Math.max(1, Math.floor(teamSize)));
+  const requiredMale = genderRatio.male * teamCount;
+  const requiredFemale = genderRatio.female * teamCount;
+  return currentMale < requiredMale || currentFemale < requiredFemale ? { requiredMale, requiredFemale, currentMale, currentFemale } : null;
+}
+
 export function drawTeams(input: TeamDrawInput): TeamDrawResult {
   const teamSize = Math.max(1, Math.floor(input.teamSize));
   const unique: DrawPlayer[] = [];

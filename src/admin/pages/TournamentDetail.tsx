@@ -23,6 +23,7 @@ import StatusTab from '../components/tournament-detail/StatusTab';
 import RankingTab from '../components/tournament-detail/RankingTab';
 import RulesTab from '../components/tournament-detail/RulesTab';
 import StageFlowTab from '../components/tournament-detail/StageFlowTab';
+import AuditLogPanel from '../components/tournament-detail/AuditLogPanel';
 import AdvancementConflictsPanel from '../components/tournament-detail/AdvancementConflictsPanel';
 
 import type { Match } from '@shared/types';
@@ -508,6 +509,7 @@ export default function TournamentDetail() {
           />
         )}
       </div>
+      <AuditLogPanel tournamentId={tournament.id} />
     </div>
   );
 }

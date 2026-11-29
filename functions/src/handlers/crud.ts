@@ -60,7 +60,18 @@ export async function deleteReferee(rid: string): Promise<string> {
 }
 
 export async function updateReferee(rid: string, fields: Record<string, unknown>): Promise<string> {
-  await db.ref(`referees/${rid}`).update(fields);
+  const data: Record<string, unknown> = { ...fields };
+  // PIN은 관리자 화면처럼 PBKDF2(salt:hash)로만 저장한다 (평문 저장 금지)
+  if ("pin" in data) {
+    const pin = data.pin;
+    delete data.pin;
+    if (typeof pin === "string" && pin.length > 0) {
+      if (pin.length < 4) return JSON.stringify({ error: "PIN은 4자리 이상입니다." });
+      const crypto = await import("crypto");
+      data.pin = await hashPinPBKDF2(pin, crypto.randomBytes(16).toString("hex"));
+    }
+  }
+  await db.ref(`referees/${rid}`).update(data);
   return JSON.stringify({ success: true, message: "심판 정보 수정 완료" });
 }
 

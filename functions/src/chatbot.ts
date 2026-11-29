@@ -4,7 +4,13 @@ import * as logger from "firebase-functions/logger";
 import * as crypto from "crypto";
 import * as admin from "firebase-admin";
 import Anthropic from "@anthropic-ai/sdk";
-import { TOOL_DEFINITIONS, executeTool } from "./chatbot-tools";
+import { TOOL_DEFINITIONS } from "./chatbot-tools";
+import { firebaseDispatchDeps } from "./chatbot-firebase-deps";
+import { redactArgs } from "./chatbot-safety";
+import {
+  APPLY_TOOL_DEFINITION, appendPendingPreviews, carriedConfirmationPrompt, createToolRunner, handleConfirmAction,
+  hasExecutedWorkflow, loadCarriedConfirmations, workflowReply,
+} from "./chatbot-request";
 import { SYSTEM_PROMPT } from "./chatbot-prompt";
 
 const anthropicApiKey = defineSecret("ANTHROPIC_API_KEY");
@@ -37,6 +43,7 @@ function checkChatbotRateLimit(uid: string): boolean {
 function sanitizeForPrompt(input: unknown, maxLen = 500): string {
   if (typeof input !== "string") return "";
   return input
+    // eslint-disable-next-line no-control-regex -- 제어 문자를 지우는 것이 목적이다
     .replace(/[\r\n\t\u0000-\u001f\u007f-\u009f]/g, " ")
     .replace(/<\/?[a-zA-Z_][^>]*>/g, "")
     .slice(0, maxLen)
@@ -74,11 +81,15 @@ export const chatbot = onRequest(
       return;
     }
 
-    const { messages, tournamentId, userRole, contextInfo } = req.body as {
+    const { messages, tournamentId, userRole, contextInfo, confirmAction, pendingConfirmationTokens } = req.body as {
       messages: ChatMessage[];
       tournamentId?: string;
       userRole?: "admin" | "referee" | "spectator";
       contextInfo?: string;
+      /** 화면의 '적용'/'취소' 버튼 (모델을 거치지 않고 저장된 미리보기 인자를 그대로 실행·취소) */
+      confirmAction?: { token?: string; decision?: "apply" | "cancel" };
+      /** 앞 턴에 받아 아직 처리하지 않은 확인 토큰 (입력창에 "적용"이라고 쓰는 확인, chatbot-request.ts) */
+      pendingConfirmationTokens?: unknown;
     };
 
     // 서버 사이드 역할 검증: Firebase Auth 토큰의 role claim 확인
@@ -106,6 +117,22 @@ export const chatbot = onRequest(
     const rlKey = authUid || req.ip || "anonymous";
     if (!checkChatbotRateLimit(rlKey)) {
       res.status(429).json({ error: "Too many requests. Please try again later." });
+      return;
+    }
+
+    const deps = firebaseDispatchDeps();
+
+    // 미리보기 '적용'/'취소' 버튼: 관리자만, 토큰을 받은 그 관리자만 (chatbot-dispatch.ts)
+    if (confirmAction && typeof confirmAction.token === "string") {
+      try {
+        const out = await handleConfirmAction(confirmAction, role, authUid, deps);
+        logger.info("Confirm action", { reqId, decision: confirmAction.decision, status: out.status, applied: out.body.applied });
+        res.status(out.status).json(out.body);
+      } catch (err: unknown) {
+        const e = err as { message?: string };
+        logger.error("Confirmed action failed", { reqId, error: e.message });
+        res.status(500).json({ error: e.message || "적용 실패", reqId });
+      }
       return;
     }
 
@@ -153,6 +180,10 @@ export const chatbot = onRequest(
       }
     }
 
+    // 입력창 확인: 앞 턴 미리보기(서버 저장본, 이 관리자의 유효한 것만)를 알려 준다
+    const carried = role === "admin" ? await loadCarriedConfirmations(pendingConfirmationTokens, authUid, deps) : [];
+    systemPrompt += carriedConfirmationPrompt(carried);
+
     // Convert to Anthropic message format
     const anthropicMessages: Anthropic.MessageParam[] = messages.map((m) => ({
       role: m.role,
@@ -163,9 +194,16 @@ export const chatbot = onRequest(
 
     // Role-based tool filtering
     const READ_ONLY_TOOLS = new Set(["list_tournaments", "get_tournament", "list_players", "list_matches", "list_courts", "list_referees", "get_schedule", "list_teams", "get_tournament_rankings"]);
+    // (READ_ONLY_TOOLS: 심판·관람자에게 보이는 도구. 쓰기 여부 판정은 chatbot-safety READ_TOOLS)
     const availableTools = role === "admin"
-      ? TOOL_DEFINITIONS
+      ? [...TOOL_DEFINITIONS, APPLY_TOOL_DEFINITION]
       : TOOL_DEFINITIONS.filter((t) => READ_ONLY_TOOLS.has(t.name));
+
+    // 모델이 부르는 도구는 모두 관문을 지난다: 보이는 도구만, 확인이 필요하면 미리보기, 쓰기는 감사 기록,
+    // 이번 요청에서 받은 토큰은 바로 쓰지 못한다 (chatbot-request.ts → chatbot-dispatch.ts)
+    const runner = createToolRunner({ role, uid: authUid, deps, allowedTools: new Set(availableTools.map(t => t.name)) });
+    const runTool = runner.run;
+    const pendingConfirmations = runner.pending;
 
     // 역할별 모델 선택: 관리자=Opus(정교한 처리), 관람자/심판=Haiku(빠른 조회)
     const MODELS = role === "admin"
@@ -233,8 +271,8 @@ export const chatbot = onRequest(
         const toolResults: Anthropic.ToolResultBlockParam[] = [];
 
         for (const toolUse of toolUseBlocks) {
-          logger.info("Tool call", { reqId, loop: loopCount, tool: toolUse.name, input: toolUse.input });
-          const result = await executeTool(toolUse.name, toolUse.input as Record<string, unknown>);
+          logger.info("Tool call", { reqId, loop: loopCount, tool: toolUse.name, input: redactArgs(toolUse.input) });
+          const result = await runTool(toolUse.name, toolUse.input as Record<string, unknown>);
           logger.info("Tool result", { reqId, loop: loopCount, tool: toolUse.name, resultPreview: result.slice(0, 200) });
 
           actions.push({
@@ -262,14 +300,14 @@ export const chatbot = onRequest(
       const isCreateRequest = /대회.*(생성|만들|시작)|생성.*대회|시뮬레이션|경기.*진행|선수.*참가|조별.*리그/.test(lastUserMsg);
       const EVASIVE_PATTERN = /제약|수동|불가능|어렵|지원하지|한계|시스템.*제약|옵션|해결.*방안|복잡|직접.*구현|진행할까|승인|확인.*사항|확인.*필요|다음.*단계|수동.*구성|표준.*토너먼트/;
 
-      // 실제 생성/시뮬레이션 도구가 호출되었는지 확인 (조회 도구는 제외)
-      const WRITE_TOOLS = new Set(["create_individual_tournament", "create_team_league", "run_full_simulation", "setup_full_tournament"]);
-      const hasWriteAction = actions.some(a => WRITE_TOOLS.has(a.tool));
+      // 실제 생성/시뮬레이션 도구가 실행되었는지 확인 (조회 도구·미리보기만 받은 호출은 제외)
+      const hasWriteAction = hasExecutedWorkflow(actions);
 
       for (let retryAttempt = 0; retryAttempt < 3; retryAttempt++) {
         const curReplyText = response.content.filter((b): b is Anthropic.TextBlock => b.type === "text").map(b => b.text).join("");
         const isEvasiveReply = EVASIVE_PATTERN.test(curReplyText);
-        if (response.stop_reason !== "end_turn" || hasWriteAction || (!isCreateRequest && !isEvasiveReply)) break;
+        // 미리보기를 보여 주고 확인을 묻는 답은 회피가 아니다 (M0i)
+        if (response.stop_reason !== "end_turn" || hasWriteAction || pendingConfirmations.length > 0 || (!isCreateRequest && !isEvasiveReply)) break;
 
         logger.warn("Evasive reply detected, forcing tool call", { reqId, retryAttempt: retryAttempt + 1 });
         anthropicMessages.push({ role: "assistant", content: response.content });
@@ -284,8 +322,8 @@ export const chatbot = onRequest(
           );
           const toolResults2: Anthropic.ToolResultBlockParam[] = [];
           for (const toolUse of toolUseBlocks2) {
-            logger.info("Retry tool call", { reqId, loop: loopCount, tool: toolUse.name, input: toolUse.input });
-            const result = await executeTool(toolUse.name, toolUse.input as Record<string, unknown>);
+            logger.info("Retry tool call", { reqId, loop: loopCount, tool: toolUse.name, input: redactArgs(toolUse.input) });
+            const result = await runTool(toolUse.name, toolUse.input as Record<string, unknown>);
             logger.info("Retry tool result", { reqId, loop: loopCount, tool: toolUse.name, resultPreview: result.slice(0, 200) });
             actions.push({ tool: toolUse.name, input: toolUse.input as Record<string, unknown>, result });
             toolResults2.push({ type: "tool_result", tool_use_id: toolUse.id, content: result });
@@ -319,45 +357,18 @@ export const chatbot = onRequest(
             const createResult = JSON.parse(createAction.result);
             if (createResult.success && createResult.tournamentId) {
               logger.info("Auto-running simulation", { reqId, tournamentId: createResult.tournamentId });
-              const simResult = await executeTool("run_full_simulation", { tournamentId: createResult.tournamentId });
+              const simResult = await runTool("run_full_simulation", { tournamentId: createResult.tournamentId });
               actions.push({ tool: "run_full_simulation", input: { tournamentId: createResult.tournamentId }, result: simResult });
             }
           } catch (e2) { logger.error("Auto-sim error", { reqId, error: e2 instanceof Error ? e2.message : String(e2) }); }
         }
       }
 
-      // 후처리: 대회 생성/시뮬레이션 도구가 호출된 경우 항상 도구 결과 기반 응답 생성
-      // AI 텍스트 의존 제거 — 도구 결과만 신뢰
-      if (hasWriteAction) {
-        // AI 텍스트 무시 → 도구 결과로 직접 응답 생성
-        const parts: string[] = [];
-        for (const action of actions) {
-          try {
-            const r = JSON.parse(action.result);
-            if (action.tool === "create_individual_tournament" || action.tool === "create_team_league") {
-              if (r.success) {
-                parts.push(`✅ 대회 생성 완료\n대회 ID: ${r.tournamentId}\n총 ${r.matchCount}경기 (${r.groupCount}개 조)`);
-                if (r.groupAssignment) parts.push(`\n조 배치:\n${r.groupAssignment}`);
-                if (r.scheduleDetail) parts.push(`\n스케줄:\n${(r.scheduleDetail as string).split("\n").slice(0, 10).join("\n")}${(r.scheduleDetail as string).split("\n").length > 10 ? "\n..." : ""}`);
-              }
-            } else if (action.tool === "run_full_simulation") {
-              if (r.success) {
-                parts.push(`\n🏆 시뮬레이션 완료 (총 ${r.totalMatches}경기, 완료 ${r.completedMatches}경기)`);
-                if (r.steps) parts.push(`\n📋 진행 단계:\n${(r.steps as string[]).map((s: string, i: number) => `${i + 1}. ${s}`).join("\n")}`);
-                // 최종 순위(finalRanking)는 대회 설정(rankingUpTo 등)을 이미 반영함.
-                // finalRanking이 있으면 groupRankings(조별 전체 목록)는 생략 → 사용자가 "N위까지만" 요청한 의도를 존중.
-                if (!r.finalRanking && r.groupRankings) parts.push(`\n📊 조별 순위:\n${r.groupRankings}`);
-                if (r.finalsResults) parts.push(`\n🎯 본선 결과:\n${r.finalsResults}`);
-                if (r.finalRanking) parts.push(`\n🏅 최종 순위:\n${r.finalRanking}`);
-              } else {
-                parts.push(`\n❌ 시뮬레이션 오류: ${r.error || JSON.stringify(r)}`);
-              }
-            }
-          } catch { /* ignore parse errors */ }
-        }
-        if (parts.length > 0) {
-          reply = parts.join("\n");
-        }
+      // 후처리: 대회 생성/시뮬레이션 도구가 실행된 경우 도구 결과 기반 응답 생성 (AI 텍스트 의존 제거 — 도구 결과만 신뢰).
+      // 미리보기(needsConfirmation)는 오류가 아니므로 건너뛴다 (chatbot-request.ts workflowReply)
+      if (hasExecutedWorkflow(actions)) {
+        const built = workflowReply(actions);
+        if (built) reply = built;
       }
 
       logger.info("Chatbot request completed", {
@@ -366,7 +377,13 @@ export const chatbot = onRequest(
         loopCount,
         replyLength: reply.length,
       });
-      res.json({ reply, actions });
+      // 확인이 필요한 변경: 모델 답이 미리보기를 빠뜨려도 사용자가 무엇을 확인하는지 듣도록 붙인다
+      reply = appendPendingPreviews(reply, pendingConfirmations);
+      res.json({
+        reply, actions,
+        pendingConfirmations: pendingConfirmations.map(p => ({ token: p.token, tool: p.tool, preview: p.preview, expiresAt: p.expiresAt })),
+        resolvedConfirmations: runner.resolved,
+      });
     } catch (err: unknown) {
       const e = err as { message?: string; status?: number };
       logger.error("Chatbot request failed", { reqId, error: e.message, status: e.status });

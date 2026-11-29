@@ -2,12 +2,12 @@ import { useState, useMemo, useCallback, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { push, update, ref } from 'firebase/database';
 import { database } from '@shared/config/firebase';
-import { byeSetsFactory, computeFinalsSeeding, correctionResult, disqualificationSetsFor, retirementSetsFor, walkoverSetsFor } from '@shared/utils/competition';
+import { byeSetsFactory, computeFinalsSeeding, correctionResult } from '@shared/utils/competition';
+import { outcomeSets, planCorrectionUpdate, planOutcomeUpdate } from '@shared/rules/adminOps';
 import { showSuccess, showError } from '@shared/utils/toast';
 import { combineWriteResults, notifyWriteOutcome, notifyTournamentWrite, toFirebaseValue, type WriteResult } from '@shared/utils/dataWrites';
 import { buildSingleEliminationSkeleton, fifthToEighthStageId, thirdPlaceStageId } from '@shared/utils/bracketSkeleton';
 import { resolveCompetitionRules } from '@shared/rules/competitionRules';
-import { disqualificationMatchFlags, retirementMatchFlags } from '@shared/rules/walkover';
 import { stageMatchesOf, usesFlow } from '@shared/rules/progression';
 import PdfDownloadButton from '@shared/components/PdfDownloadButton';
 import TieDecisionPanel from './TieDecisionPanel';
@@ -290,7 +290,8 @@ export default function StatusTab({ tournament, matches, updateTournament, updat
     if (!correctionMatch || !correctionReason.trim()) return;
     setCorrectionSaving(true);
     try {
-      const corrected = correctionResult(correctionMatch, correctionSets, tournament, correctionMatch.sets);
+      // 승자 재판정은 shared/rules/adminOps (챗봇 record_match_result와 같은 함수)
+      const corrected = planCorrectionUpdate(correctionMatch, correctionSets, tournament);
       const newSets: SetScore[] = corrected.sets;
       const newWinnerId = corrected.winnerId;
 
@@ -320,7 +321,7 @@ export default function StatusTab({ tournament, matches, updateTournament, updat
         sets: newSets,
         winnerId: newWinnerId,
         // 수정한 결과는 관리자 결과: 불참(DNP) 자동 부전패 표시를 지워 불참을 풀어도 되돌리지 않게 한다
-        dnpForfeit: null,
+        dnpForfeit: corrected.dnpForfeit,
         scoreHistory: [...existingHistory, historyEntry],
       });
 
@@ -354,20 +355,6 @@ export default function StatusTab({ tournament, matches, updateTournament, updat
     setWalkoverKind('forfeit');
   };
 
-  /** 선택한 결과 종류로 기록될 세트 */
-  const walkoverResultSets = (m: Match, winnerId: string): SetScore[] => {
-    const p1Id = m.player1Id || m.team1Id || 'player1';
-    const p2Id = m.player2Id || m.team2Id || 'player2';
-    const isP1Winner = winnerId === p1Id;
-    if (walkoverKind === 'retired') {
-      return retirementSetsFor(m, tournament, isP1Winner ? 2 : 1, winnerId, isP1Winner ? p2Id : p1Id);
-    }
-    // 실격: 얻은 점수를 지우고 모든 세트 목표 점수:0 (부전승 점수 설정과 상관없이)
-    if (walkoverKind === 'disqualified') return disqualificationSetsFor(m, tournament, isP1Winner ? 1 : 2, winnerId);
-    // 부전승 = 대회 규칙의 부전승 점수 × 이겨야 하는 세트 수 (기본 11:0, 3세트제 → 2세트, 팀 31:0)
-    return walkoverSetsFor(m, tournament, isP1Winner ? 1 : 2, winnerId);
-  };
-
   const handleSaveWalkover = async () => {
     if (!walkoverMatch || !walkoverWinnerId || !walkoverReason.trim()) return;
     setWalkoverSaving(true);
@@ -388,24 +375,15 @@ export default function StatusTab({ tournament, matches, updateTournament, updat
 
       const existingHistory = toArray(walkoverMatch.scoreHistory);
 
-      const resultSets = walkoverResultSets(walkoverMatch, walkoverWinnerId);
-      const reason = walkoverReason.trim();
-      // 경기 포기: 대회 규칙의 처리 방식을 따른다. '규정 불이행 패처럼'이면 부전승으로도 표시해 부전승 규칙으로 집계하고,
-      // 그 밖에는 실제 경기로 집계한다(부전승 표시를 지우고 기권 표시만 남긴다).
-      // 실격은 부전승으로 집계하고(승점 부전승/부전패) 실격 표시를 남긴다
-      const flags = walkoverKind === 'retired'
-        ? retirementMatchFlags(resolveCompetitionRules(tournament, walkoverMatch.stageId), reason)
-        : walkoverKind === 'disqualified'
-          ? disqualificationMatchFlags(reason)
-          : { walkover: true as const, walkoverReason: reason, retired: null, retiredReason: null, disqualified: null, disqualifiedReason: null };
+      // 결과 종류별 세트·표시(부전승·기권·실격)는 shared/rules/adminOps (챗봇 record_match_outcome과 같은 함수)
+      const plan = planOutcomeUpdate(walkoverMatch, tournament, { kind: walkoverKind, winnerId: walkoverWinnerId, reason: walkoverReason });
+      if ('error' in plan) {
+        showError(t('admin.tournamentDetail.statusTab.walkoverError'));
+        return;
+      }
 
       const result = await updateMatch(walkoverMatch.id, {
-        status: 'completed',
-        winnerId: walkoverWinnerId,
-        ...flags,
-        // 관리자가 직접 기록한 결과: 불참(DNP) 자동 부전패 표시를 지워 불참을 풀어도 되돌리지 않게 한다
-        dnpForfeit: null, doubleForfeit: null,
-        sets: resultSets,
+        ...(plan.updates as MatchUpdate),
         scoreHistory: [...existingHistory, historyEntry],
       });
 
@@ -861,7 +839,7 @@ export default function StatusTab({ tournament, matches, updateTournament, updat
               {walkoverWinnerId && (
                 <p className="text-sm text-cyan-300" aria-live="polite">
                   {t('admin.tournamentDetail.walkoverModal.retiredPreview', {
-                    sets: walkoverResultSets(walkoverMatch, walkoverWinnerId).map(s => `${s.player1Score}:${s.player2Score}`).join(', '),
+                    sets: outcomeSets(walkoverMatch, tournament, walkoverKind, walkoverWinnerId).map(s => `${s.player1Score}:${s.player2Score}`).join(', '),
                   })}
                 </p>
               )}

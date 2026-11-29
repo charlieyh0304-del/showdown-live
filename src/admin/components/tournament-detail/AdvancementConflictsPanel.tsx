@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { useAdvancementConflicts, type AdvancementConflict } from '@shared/hooks/useFirebase';
 import { combineWriteResults, notifyWriteOutcome, type WriteResult } from '@shared/utils/dataWrites';
 import { showError } from '@shared/utils/toast';
-import { isTeamType } from '@shared/rules/competitionRules';
+import { conflictApplyUpdate, conflictRoster } from '@shared/rules/adminOps';
 import type { Match, MatchUpdate, Team } from '@shared/types';
 
 /**
@@ -14,17 +14,6 @@ import type { Match, MatchUpdate, Team } from '@shared/types';
  * - 유지: 지금 값을 그대로 두고 충돌 기록을 지운다.
  * 접근성: 제목 + 목록, 버튼마다 경기·자리·선수 이름이 들어간 라벨, 처리 결과는 aria-live로 알린다.
  */
-/** 서버 fillPatch와 같은 모양의 명단 객체 (undefined 필드 없이) */
-function rosterValue(team: Partial<Team>, id: string, name: string): Team {
-  return {
-    id: team.id || id,
-    name: team.name || name,
-    memberIds: team.memberIds || [],
-    memberNames: team.memberNames || [],
-    coachName: team.coachName || '',
-  };
-}
-
 export interface AdvancementConflictsPanelProps {
   tournamentId: string;
   matches: Match[];
@@ -49,39 +38,17 @@ export default function AdvancementConflictsPanel({ tournamentId, matches, updat
   const sideLabel = (side: 1 | 2) => t(side === 1 ? 'common.competitionRules.conflicts.side1' : 'common.competitionRules.conflicts.side2');
   const nameOr = (name: string, id: string) => name || id || t('common.competitionRules.conflicts.empty');
 
-  /**
-   * 진출할 팀의 명단 객체 (서버 fillPatch처럼 team{N}을 함께 써야 심판·관전 화면이 선수 명단을 잃지 않는다).
-   * 원 경기에서 그 팀이 있던 쪽의 team{N} → 팀 목록 순으로 찾는다.
-   */
-  const rosterOf = (c: AdvancementConflict): Team | null => {
-    if (!c.expectedId) return null;
-    const src = byId.get(c.sourceMatchId);
-    if (src) {
-      const side = src.team1Id === c.expectedId ? src.team1 : src.team2Id === c.expectedId ? src.team2 : undefined;
-      if (side) return rosterValue(side, c.expectedId, c.expectedName);
-    }
-    const team = teams.find(tm => tm.id === c.expectedId);
-    return team ? rosterValue(team, c.expectedId, c.expectedName) : null;
-  };
-
   const apply = async (c: AdvancementConflict, key: string) => {
     const m = byId.get(c.downstreamMatchId);
-    if (!m || m.status !== 'pending') {
+    // 쓰기 내용은 shared/rules/adminOps (챗봇 resolve_advancement_conflict와 같은 함수)
+    const plan = m ? conflictApplyUpdate(c, m, conflictRoster(c, byId.get(c.sourceMatchId), teams), t('common.competitionRules.undecided')) : null;
+    if (!m || !plan || 'error' in plan) {
       setAnnouncement(t('common.competitionRules.conflicts.cannotApply'));
       return;
     }
     setBusy(key);
     try {
-      const n = c.side;
-      const name = c.expectedId ? c.expectedName : t('common.competitionRules.undecided');
-      const data: MatchUpdate = n === 1
-        ? { player1Id: c.expectedId, player1Name: name, player1Source: c.expectedId ? { matchId: c.sourceMatchId, outcome: c.outcome, id: c.expectedId, name: c.expectedName, prevName: t('common.competitionRules.undecided') } : null }
-        : { player2Id: c.expectedId, player2Name: name, player2Source: c.expectedId ? { matchId: c.sourceMatchId, outcome: c.outcome, id: c.expectedId, name: c.expectedName, prevName: t('common.competitionRules.undecided') } : null };
-      if (isTeamType(m.type) || m.team1Id !== undefined || m.team2Id !== undefined) {
-        // 빈 자리로 바꾸거나 명단을 못 찾으면 team{N}을 지운다(다른 팀의 옛 명단이 남지 않게)
-        const roster = rosterOf(c);
-        Object.assign(data, n === 1 ? { team1Id: c.expectedId, team1Name: name, team1: roster } : { team2Id: c.expectedId, team2Name: name, team2: roster });
-      }
+      const data = plan.updates as MatchUpdate;
       const outcome = combineWriteResults([await updateMatch(m.id, data)]);
       if (outcome === 'failed') { showError(t('common.competitionRules.conflicts.failed')); return; }
       await dismissConflict(c.downstreamMatchId, c.side);

@@ -8,6 +8,7 @@
  */
 import type { Match, MatchUpdate, ScheduleSlot, Team } from '../types';
 import { showError, showSuccess, showWarning } from './toast';
+import { manualScheduleWrite } from '../rules/adminOps';
 
 // ===== 공통 =====
 
@@ -52,12 +53,8 @@ export function buildManualScheduleUpdate(edit: {
   courtId: string;
   courtName: string;
 }): MatchUpdate {
-  return {
-    scheduledDate: edit.scheduledDate || null,
-    scheduledTime: edit.scheduledTime || null,
-    courtId: edit.courtId || null,
-    courtName: edit.courtName || null,
-  };
+  // 쓰기 내용은 shared/rules/adminOps (챗봇 reschedule_match와 같은 함수)
+  return manualScheduleWrite(edit);
 }
 
 // ===== 팀 =====

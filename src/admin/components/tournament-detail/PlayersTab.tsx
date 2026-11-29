@@ -1,7 +1,7 @@
 import { useState, useCallback, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { Player, Team, SeedEntry, Tournament, RandomTeamDraw } from '@shared/types';
-import { drawTeams } from '@shared/rules/teamDraw';
+import { drawTeams, genderShortage } from '@shared/rules/teamDraw';
 import { makeSeed } from '@shared/rules/rng';
 import { showWarning } from '@shared/utils/toast';
 import { showConfirm } from '@shared/utils/confirm';
@@ -282,16 +282,11 @@ function PlayersTab({ tournament, tournamentPlayers, globalPlayers, addTournamen
       const genderRatio = tournament.teamRules?.genderRatio;
       const configuredRatio = genderRatio && (genderRatio.male > 0 || genderRatio.female > 0) ? genderRatio : null;
 
-      const males = tournamentPlayers.filter(p => p.gender === 'male');
-      const females = tournamentPlayers.filter(p => p.gender === 'female');
-      if (configuredRatio && males.length > 0 && females.length > 0) {
-        const teamCount = Math.floor(tournamentPlayers.length / teamSize);
-        const requiredMales = configuredRatio.male * teamCount;
-        const requiredFemales = configuredRatio.female * teamCount;
-        if (males.length < requiredMales || females.length < requiredFemales) {
-          showWarning(t('admin.tournamentDetail.playersTabInline.genderShortageAlert', { requiredMale: requiredMales, requiredFemale: requiredFemales, currentMale: males.length, currentFemale: females.length }));
-          return;
-        }
+      // 성별 비율 부족 판정은 챗봇 draw_random_teams와 같은 함수(shared/rules/teamDraw genderShortage)
+      const shortage = genderShortage(tournamentPlayers.map(p => ({ id: p.id, gender: p.gender })), teamSize, configuredRatio);
+      if (shortage) {
+        showWarning(t('admin.tournamentDetail.playersTabInline.genderShortageAlert', { ...shortage }));
+        return;
       }
 
       // 재현 가능한 추첨(shared/rules/teamDraw): seed와 결과를 대회에 기록한다.

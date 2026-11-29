@@ -65,6 +65,12 @@ export async function submitLineup(input: Record<string, unknown>): Promise<stri
   const side: LineupSide | null = sideIn === "team1" || sideIn === "team2" ? sideIn
     : teamId && teamId === match.team1Id ? "team1" : teamId && teamId === match.team2Id ? "team2" : null;
   if (!side) return JSON.stringify({ error: "side(team1/team2) 또는 이 경기의 teamId를 주세요." });
+  if (input.clear === true) {
+    // 관리자 출전 명단 창의 '삭제'와 같다: 공개(동전 던지기) 전 비공개 명단만 지운다
+    if (match.lineupRevealedAt) return JSON.stringify({ error: "동전 던지기에서 이미 공개된 명단은 바꿀 수 없습니다." });
+    await db.ref(lineupPath(tid, mid, side)).remove();
+    return JSON.stringify({ success: true, message: `${asString(side === "team1" ? match.team1Name : match.team2Name, side)} 출전 명단을 지웠습니다.` });
+  }
   const sideTeamId = asString(side === "team1" ? match.team1Id : match.team2Id);
   const teamSnap = sideTeamId ? await db.ref(`teams/${tid}/${sideTeamId}`).once("value") : null;
   const roster = rosterOf((teamSnap?.val() as Record<string, unknown> | null) ?? (match[side] as Record<string, unknown> | undefined));

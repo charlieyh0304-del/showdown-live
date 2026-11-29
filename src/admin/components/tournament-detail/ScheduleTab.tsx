@@ -7,6 +7,7 @@ import { CLEARED_SCHEDULE_FIELDS, buildManualScheduleUpdate, combineWriteResults
 import type { Match, MatchStatus, MatchUpdate, ScheduleSlot, Tournament } from '@shared/types';
 import { resolveCompetitionRules, type TournamentLike } from '@shared/rules/competitionRules';
 import { allocateMatches, toAllocMatch, toFixedMatches } from '@shared/rules/scheduling';
+import { firstSameTimeConflict, manualScheduleIssues } from '@shared/rules/adminOps';
 
 // Firebase can return arrays as objects with numeric keys; ensure we always get an array
 function toArray<T>(val: T[] | Record<string, T> | undefined | null): T[] {
@@ -83,39 +84,21 @@ export default function ScheduleTab({ tournament, matches, courts: allCourts, re
   const [resettingSchedule, setResettingSchedule] = useState(false);
   const [scheduleConflict, setScheduleConflict] = useState('');
 
-  // Check if a player/team has another match at the same date+time
-  const checkPlayerTimeConflict = useCallback((matchId: string, date: string, time: string): string | null => {
+  // 경기 하나를 옮길 때의 문제: 같은 시각 선수 겹침(막는다), 휴식 부족·코트 겹침(확인 후 저장).
+  // 판정은 shared/rules/adminOps manualScheduleIssues (챗봇 reschedule_match와 같은 함수). 저장 안 한 다른 경기 편집도 반영한다.
+  const scheduleIssuesFor = useCallback((matchId: string, edit: { scheduledDate: string; scheduledTime: string; courtId: string }) => {
+    const effective = matches.map(m => {
+      const e = manualEdits[m.id];
+      return { ...(m as unknown as Record<string, unknown>), id: m.id, scheduledDate: e?.scheduledDate || m.scheduledDate || '', scheduledTime: e?.scheduledTime || m.scheduledTime || '', courtId: e?.courtId || m.courtId || '' };
+    });
+    return manualScheduleIssues(matchId, { date: edit.scheduledDate, time: edit.scheduledTime, courtId: edit.courtId }, effective, tournament, interval);
+  }, [matches, manualEdits, tournament, interval]);
+
+  const checkPlayerTimeConflict = useCallback((matchId: string, date: string, time: string, courtId = ''): string | null => {
     if (!date || !time) return null;
-    const currentMatch = matches.find(m => m.id === matchId);
-    if (!currentMatch) return null;
-
-    const currentPlayerIds = currentMatch.type === 'team'
-      ? [currentMatch.team1Id, currentMatch.team2Id, currentMatch.team1Name, currentMatch.team2Name]
-      : [currentMatch.player1Id, currentMatch.player2Id, currentMatch.player1Name, currentMatch.player2Name];
-
-    for (const other of matches) {
-      if (other.id === matchId || other.status === 'completed') continue;
-      const otherEdit = manualEdits[other.id];
-      const otherDate = otherEdit?.scheduledDate || other.scheduledDate || '';
-      const otherTime = otherEdit?.scheduledTime || other.scheduledTime || '';
-      if (otherDate !== date || otherTime !== time) continue;
-
-      const otherPlayerIds = other.type === 'team'
-        ? [other.team1Id, other.team2Id, other.team1Name, other.team2Name]
-        : [other.player1Id, other.player2Id, other.player1Name, other.player2Name];
-
-      for (const pid of currentPlayerIds) {
-        if (pid && otherPlayerIds.includes(pid)) {
-          const name = pid;
-          const otherLabel = other.type === 'individual'
-            ? `${other.player1Name ?? '?'} vs ${other.player2Name ?? '?'}`
-            : `${other.team1Name ?? '?'} vs ${other.team2Name ?? '?'}`;
-          return `${name}: ${date} ${time} ${otherLabel}`;
-        }
-      }
-    }
-    return null;
-  }, [matches, manualEdits]);
+    const same = firstSameTimeConflict(scheduleIssuesFor(matchId, { scheduledDate: date, scheduledTime: time, courtId }));
+    return same ? `${same.participantId}: ${date} ${time} ${same.label}` : null;
+  }, [scheduleIssuesFor]);
 
   const getManualEdit = (match: Match) => {
     if (manualEdits[match.id]) return manualEdits[match.id];
@@ -147,11 +130,19 @@ export default function ScheduleTab({ tournament, matches, courts: allCourts, re
     const edit = manualEdits[matchId];
     if (!edit) return;
     // Check for player time conflict
-    const conflict = checkPlayerTimeConflict(matchId, edit.scheduledDate, edit.scheduledTime);
+    const conflict = checkPlayerTimeConflict(matchId, edit.scheduledDate, edit.scheduledTime, edit.courtId);
     if (conflict) {
       setScheduleConflict(conflict);
       setTimeout(() => setScheduleConflict(''), 5000);
       return;
+    }
+    // 휴식 부족(대회 규칙 최소 휴식)·코트 겹침은 알리고 확인을 받는다 (챗봇 reschedule_match 미리보기와 같은 판정)
+    const warnings = scheduleIssuesFor(matchId, edit).filter(i => i.kind === 'rest' || i.kind === 'court_busy');
+    if (warnings.length > 0) {
+      const lines = warnings.map(i => i.kind === 'rest'
+        ? t('admin.tournamentDetail.scheduleTab.restWarning', { name: i.participantId, match: i.label, rest: Math.max(0, i.restMinutes), min: i.minRest })
+        : t('admin.tournamentDetail.scheduleTab.courtBusyWarning', { match: i.label }));
+      if (!await showConfirm({ message: [...lines, t('admin.tournamentDetail.scheduleTab.saveAnyway')].join('\n') })) return;
     }
     setScheduleConflict('');
     setSavingMatchId(matchId);
@@ -183,7 +174,7 @@ export default function ScheduleTab({ tournament, matches, courts: allCourts, re
     } finally {
       setSavingMatchId(null);
     }
-  }, [manualEdits, matches, schedule, updateMatch, updateScheduleSlot, checkPlayerTimeConflict, t]);
+  }, [manualEdits, matches, schedule, updateMatch, updateScheduleSlot, checkPlayerTimeConflict, scheduleIssuesFor, t]);
 
   const handleResetSchedule = useCallback(async () => {
     if (!await showConfirm({ message: t('admin.tournamentDetail.scheduleTab.resetConfirm'), destructive: true })) return;

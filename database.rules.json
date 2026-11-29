@@ -134,6 +134,10 @@
       ".read": "auth.token.role === 'admin'",
       "$tournamentId": { ".write": "auth.token.role === 'admin'" }
     },
+    "auditLog": {
+      "$tournamentId": { ".read": "auth.token.role === 'admin'", ".write": false }
+    },
+    "chatbotConfirmations": { ".read": false, ".write": false },
     "auth": {
       "rateLimits": {
         ".read": false,

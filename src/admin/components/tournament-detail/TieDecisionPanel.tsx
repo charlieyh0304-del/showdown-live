@@ -4,6 +4,7 @@ import { showError } from '@shared/utils/toast';
 import { AGE_CRITERIA, tiebreakDecisionKey } from '@shared/rules/competitionRules';
 import { ageOrderSuggestion, type UnresolvedTie } from '@shared/rules/tiebreak';
 import { usePlayerBirthYears } from '@shared/hooks/useFirebase';
+import { tieDecisionRecord } from '@shared/rules/adminOps';
 
 /**
  * 진출 경계에서 동률 규칙으로 풀리지 않은 동률을 관리자가 정하는 패널 (M0c).
@@ -78,9 +79,13 @@ export default function TieDecisionPanel({ ties, nameOf, groupLabel, updateTourn
         const save = async () => {
           setSaving(key);
           try {
-            const ok = await updateTournament({
-              [`rules/tiebreakDecisions/${key}`]: { ids: order, scope: tie.scope, decidedAt: Date.now(), decidedBy: 'admin', ...(ageCriterion ? { note: ageCriterion } : {}) },
-            });
+            // 기록 내용은 shared/rules/adminOps (챗봇 decide_tie와 같은 함수)
+            const rec = tieDecisionRecord(tie, order, Date.now(), 'admin', ageCriterion);
+            if ('error' in rec) {
+              showError(t('common.competitionRules.tie.saveFailed'));
+              return;
+            }
+            const ok = await updateTournament({ [`rules/tiebreakDecisions/${rec.key}`]: rec.value });
             if (ok === false) {
               showError(t('common.write.tournamentConflict'));
               return;
