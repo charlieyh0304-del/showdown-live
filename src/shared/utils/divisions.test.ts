@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
-  ALL_DIVISIONS, DEFAULT_DIVISION_ID, divisionOfMatch, divisionsOfPlayer, filterByDivision, getDivisions, hasDivisionChoice,
+  ALL_DIVISIONS, DEFAULT_DIVISION_ID, divisionOfMatch, divisionSlices, divisionsOfPlayer, filterByDivision, getDivisions, hasDivisionChoice,
   resolveDivisionChoice, rulesScopeStageId, type Division,
 } from './divisions';
 import { focusKeySelector, peekFocusKey, rememberFocusKey, takeFocusKey } from './focusReturn';
@@ -49,6 +49,24 @@ describe('divisions (부)', () => {
     expect(rulesScopeStageId('men', multi)).toBe('men_qualifying');
     expect(rulesScopeStageId('women', multi)).toBeUndefined();
     expect(rulesScopeStageId(ALL_DIVISIONS, multi)).toBeUndefined();
+  });
+
+  it('a tournament with exactly one division node reads that division (stages, finals config) with no heading', () => {
+    const t = {
+      id: 't1', type: 'individual',
+      divisions: { default: { name: '남자부', order: 0, stages: [{ id: 's1', format: 'roundRobin' }], finalsConfig: { advanceCount: 4 }, rules: { setsToWin: 3 } } },
+    } as never as Parameters<typeof divisionSlices>[0];
+    const ds = getDivisions(t);
+    expect(hasDivisionChoice(ds)).toBe(false);
+    const ms = [{ id: 'm1', stageId: 's1' }, { id: 'm2', divisionId: 'default' }];
+    const slices = divisionSlices(t, ms, resolveDivisionChoice(null, ds), ds);
+    expect(slices).toHaveLength(1);
+    expect(slices[0].label).toBe('');
+    const view = slices[0].tournament as unknown as { stages?: unknown[]; finalsConfig?: unknown; activeDivisionId?: string };
+    expect(view.stages).toHaveLength(1);
+    expect(view.finalsConfig).toEqual({ advanceCount: 4 });
+    expect(view.activeDivisionId).toBe('default');
+    expect(slices[0].matches).toHaveLength(2);
   });
 });
 

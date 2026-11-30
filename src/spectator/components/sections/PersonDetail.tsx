@@ -9,6 +9,7 @@ import { buildScheduleRows, groupProgress, matchesOfPlayer, matchesOfReferee, ne
 import type { PersonEntry } from '../../utils/peopleSearch';
 import { flowGroupLabel } from '@shared/utils/flowText';
 import { divisionsOfPlayer, hasDivisionChoice, type Division } from '@shared/utils/divisions';
+import { divisionIdOfMatch, divisionView, findDivision, hasDivisionNodes, listDivisions, matchesOfDivision } from '@shared/rules/divisions';
 
 interface CommonProps {
   tournament: Tournament;
@@ -45,16 +46,32 @@ export function PlayerDetail({ person, playerKey, tournament, tournamentId, matc
   const next = useMemo(() => nextMatchRows(rows, now, { includeUntimed: true })[0], [rows, now]);
   const stats = useMemo(() => participantStats(mine, tournament).find(r => r.playerId === id), [mine, tournament, id]);
 
-  const standing = useMemo(() => {
-    const gid = mine.find(m => m.groupId)?.groupId;
-    if (!gid) return null;
-    const gm = matches.filter(m => m.groupId === gid);
-    const row = calculateGroupRanking(gm, undefined, tournament, gid).find(r => r.playerId === id);
+  // 부(M1d): 순위·최종 순위는 선수가 나간 부마다 그 부의 경기·규칙·순위 설정(부 보기)으로 따로 낸다. 부를 섞지 않는다.
+  const scopes = useMemo(() => {
+    if (!hasDivisionNodes(tournament)) return [{ did: '', label: '', view: tournament, dMatches: matches, dMine: mine }];
+    const ids = new Set(mine.map(m => divisionIdOfMatch(tournament, m)));
+    const multi = listDivisions(tournament).length > 1;
+    return [...ids].map(did => ({
+      did,
+      label: multi ? findDivision(tournament, did)?.name ?? did : '',
+      view: divisionView(tournament, did),
+      dMatches: matchesOfDivision(tournament, matches, did),
+      dMine: mine.filter(m => divisionIdOfMatch(tournament, m) === did),
+    }));
+  }, [tournament, matches, mine]);
+  const standings = useMemo(() => scopes.flatMap(sc => {
+    const gid = sc.dMine.find(m => m.groupId)?.groupId;
+    if (!gid) return [];
+    const gm = sc.dMatches.filter(m => m.groupId === gid);
+    const row = calculateGroupRanking(gm, undefined, sc.view, gid).find(r => r.playerId === id);
     const prog = groupProgress(gm)[0];
-    return row ? { gid, rank: row.rank, tied: !!row.tied, provisional: !!prog?.provisional } : null;
-  }, [mine, matches, tournament, id]);
+    return row ? [{ key: sc.did || 'all', label: sc.label, group: flowGroupLabel(sc.view, gid, t) ?? null, gid, rank: row.rank, tied: !!row.tied, provisional: !!prog?.provisional }] : [];
+  }), [scopes, id, t]);
   const playerDivisions = useMemo(() => (hasDivisionChoice(divisions) ? divisionsOfPlayer(mine, divisions) : []), [mine, divisions]);
-  const finalPlace = useMemo(() => finalRankingRows(matches, tournament).find(r => r.id === id && r.place !== null), [matches, tournament, id]);
+  const finalPlaces = useMemo(() => scopes.flatMap(sc => {
+    const row = finalRankingRows(sc.dMatches, sc.view).find(r => r.id === id && r.place !== null);
+    return row ? [{ key: sc.did || 'all', label: sc.label, place: row.place, joint: !!row.joint }] : [];
+  }), [scopes, id]);
 
   if (mine.length === 0) {
     return (
@@ -93,16 +110,27 @@ export function PlayerDetail({ person, playerKey, tournament, tournamentId, matc
         <dd>{live ? t('spectator.person.playingNow', { court: live.court.name || '-' }) : next
           ? t('spectator.person.nextAt', { when: [next.time.date, next.time.time].filter(Boolean).join(' ') || t('spectator.schedule.timeTbd'), court: next.court.name || '-' })
           : t('spectator.person.noMore')}</dd>
-        {standing && <>
+        {standings.length > 0 && <>
           <dt style={{ color: '#9ca3af' }}>{t('spectator.person.standing')}</dt>
-          <dd>
-            {t('spectator.person.groupRank', { group: standing.gid, rank: standing.tied ? t('common.competitionRules.jointPlace', { place: standing.rank }) : t('common.competitionRules.place', { place: standing.rank }) })}
-            {standing.provisional && <strong style={{ marginLeft: '0.5rem', color: '#fbbf24' }}>{t('spectator.person.provisional')}</strong>}
-          </dd>
+          {standings.map(st => {
+            const rank = st.tied ? t('common.competitionRules.jointPlace', { place: st.rank }) : t('common.competitionRules.place', { place: st.rank });
+            return (
+              <dd key={st.key}>
+                {st.label && `${st.label}: `}
+                {st.group ? `${st.group} ${rank}` : t('spectator.person.groupRank', { group: st.gid, rank })}
+                {st.provisional && <strong style={{ marginLeft: '0.5rem', color: '#fbbf24' }}>{t('spectator.person.provisional')}</strong>}
+              </dd>
+            );
+          })}
         </>}
-        {finalPlace && <>
+        {finalPlaces.length > 0 && <>
           <dt style={{ color: '#9ca3af' }}>{t('common.competitionRules.placeHeader')}</dt>
-          <dd>{finalPlace.joint ? t('common.competitionRules.jointPlace', { place: finalPlace.place }) : t('common.competitionRules.place', { place: finalPlace.place })}</dd>
+          {finalPlaces.map(fp => (
+            <dd key={fp.key}>
+              {fp.label && `${fp.label}: `}
+              {fp.joint ? t('common.competitionRules.jointPlace', { place: fp.place }) : t('common.competitionRules.place', { place: fp.place })}
+            </dd>
+          ))}
         </>}
         <dt style={{ color: '#9ca3af' }}>{t('spectator.tournament.playerRecord.record')}</dt>
         <dd>{t('spectator.players.record', { w: stats?.wins ?? 0, l: stats?.losses ?? 0 })}{pct !== null && ` (${t('spectator.person.winRate', { pct })})`}</dd>

@@ -27,6 +27,11 @@ describe('walkover sets from tournament rules', () => {
     expect(walkoverSetsFor({ type: 'team' }, tour({ type: 'team' }), 1, 'x').map(s => s.player1Score)).toEqual([31]);
     expect(byeSetsFactory(tour({ rules: { walkover: { byeCountsAsWalkover: false } } }), 'f', 'individual')(1, 'a')).toEqual([]);
   });
+  it('a division match without a stageId uses the division rules layer (M1d)', () => {
+    const t = tour({ divisions: { men: { name: '남자부', order: 0 }, women: { name: '여자부', order: 1, rules: { walkover: { setScore: 7 } } } } } as Partial<Tournament>);
+    expect(walkoverSetsFor({ type: 'individual', divisionId: 'women' }, t, 1, 'a').map(s => s.player1Score)).toEqual([7, 7]);
+    expect(walkoverSetsFor({ type: 'individual', divisionId: 'men' }, t, 1, 'a').map(s => s.player1Score)).toEqual([11, 11]);
+  });
   it('score correction uses the match rules (B12: team 31 winner is not null)', () => {
     expect(resolveMatchScoring({ type: 'team' }, tour({ type: 'team' })).winScore).toBe(31);
   });

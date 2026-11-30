@@ -15,7 +15,7 @@ import {
   buildDisqualificationSets, buildRetirementSets, buildWalkoverSets, disqualificationMatchFlags, retirementMatchFlags,
   type SetScoreLike, type WalkoverSet,
 } from './walkover';
-import { parseMinutes, scheduleParticipantIds } from './scheduling';
+import { parseMinutes, scheduleParticipantIds, type TeamMembersLookup } from './scheduling';
 
 type Data = Record<string, unknown>;
 const str = (v: unknown): string => (typeof v === 'string' ? v : '');
@@ -332,6 +332,8 @@ export function manualScheduleIssues(
   matches: ReadonlyArray<Data & { id: string }>,
   tournament: TournamentLike | null | undefined,
   matchDuration: number,
+  /** 팀 ID → 팀원 ID (부를 넘어 같은 선수를 한 사람으로, scheduling.teamMemberMap) */
+  members?: TeamMembersLookup,
 ): ScheduleIssue[] {
   const out: ScheduleIssue[] = [];
   const cur = matches.find(m => m.id === matchId);
@@ -340,15 +342,15 @@ export function manualScheduleIssues(
   if (!target.date || !/^\d{1,2}:\d{2}$/.test(target.time)) return out;
   const start = parseMinutes(target.time);
   const dur = Math.max(1, matchDuration);
-  const ids = new Set([...scheduleParticipantIds(cur), ...legacyNameKeys(cur)]);
-  const restRule = (m: Data) => resolveCompetitionRules(tournament, m.stageId).schedule.minRestMinutes;
+  const ids = new Set([...scheduleParticipantIds(cur, members), ...legacyNameKeys(cur)]);
+  const restRule = (m: Data) => resolveCompetitionRules(tournament, { stageId: m.stageId, divisionId: m.divisionId }).schedule.minRestMinutes;
   for (const o of matches) {
     if (o.id === matchId) continue;
     const date = str(o.scheduledDate);
     const time = str(o.scheduledTime);
     if (date !== target.date || !/^\d{1,2}:\d{2}$/.test(time)) continue;
     const oStart = parseMinutes(time);
-    const oIds = [...scheduleParticipantIds(o), ...legacyNameKeys(o)];
+    const oIds = [...scheduleParticipantIds(o, members), ...legacyNameKeys(o)];
     const shared = oIds.find(id => ids.has(id));
     if (shared && oStart === start && o.status !== 'completed') {
       out.push({ kind: 'same_time', matchId: o.id, participantId: shared, label: labelOf(o) });

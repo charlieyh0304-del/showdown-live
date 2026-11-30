@@ -6,7 +6,8 @@
  */
 import { db, asString, asBoolean } from "../db-helpers";
 import { resolveScoringRules, sweepAdvancement, walkoverSetsForTournament, type MatchData as AdvMatchData } from "../lib/advancement";
-import { matchWinnerByRules, resolveMatchScoring, setWinnerByRules } from "../shared/rules/competitionRules";
+import { matchWinnerByRules, resolveMatchScoring, setWinnerByRules, toList } from "../shared/rules/competitionRules";
+import { divisionView, divisionWritePath, hasDivisionNodes, listDivisions, matchesOfDivision } from "../shared/rules/divisions";
 import { matchDecidedBy, timeLimitOf } from "../shared/rules/timeLimit";
 import { simulateTimeExpiry, type SimSet } from "../lib/sim-time-limit";
 import { playersOnCourtOf, servesPerTurnOf, sideChangePointOf } from "../shared/rules/serve";
@@ -508,56 +509,58 @@ export async function simulateMatches(input: Record<string, unknown>, executeToo
       statusBulk[`tournaments/${tid}/status`] = "in_progress";
     }
 
-    // 스테이지 상태: 해당 스테이지의 경기가 모두 완료되면 completed
-    const tourStages = tourData.stages as Array<{ id: string }> | undefined;
-    if (tourStages) {
-      for (const stage of tourStages) {
-        if (!stage.id) continue;
+    // 스테이지 상태: 해당 스테이지의 경기가 모두 완료되면 completed (부가 있으면 부마다 그 부의 단계 경로)
+    const simDivisions = listDivisions(tourData).map(d => ({ id: d.id, view: divisionView(tourData, d.id) }));
+    const simMulti = hasDivisionNodes(tourData);
+    for (const d of simDivisions) {
+      const tourStages = toList<{ id: string }>(d.view.stages);
+      tourStages.forEach((stage, idx) => {
+        if (!stage || !stage.id) return;
         const stageMatches = allMatches.filter(m => m.stageId === stage.id);
+        const path = `tournaments/${tid}/${divisionWritePath(tourData, d.id, `stages/${idx}/status`)}`;
         if (stageMatches.length > 0 && stageMatches.every(m => m.status === "completed")) {
-          statusBulk[`tournaments/${tid}/stages/${tourStages.indexOf(stage)}/status`] = "completed";
+          statusBulk[path] = "completed";
         } else if (stageMatches.some(m => m.status === "completed" || m.status === "in_progress")) {
-          statusBulk[`tournaments/${tid}/stages/${tourStages.indexOf(stage)}/status`] = "in_progress";
+          statusBulk[path] = "in_progress";
         }
-      }
+      });
     }
 
     if (Object.keys(statusBulk).length > 0) await db.ref().update(statusBulk);
 
-    // 예선 완료 시 결승 자동 생성 + 시뮬레이션 (풀리그는 결승 없음)
+    // 예선 완료 시 결승 자동 생성 + 시뮬레이션 (풀리그는 결승 없음). 부마다 그 부의 예선·경기로 본다.
     // skipAutoGenerate가 true이면 건너뜀 (run_full_simulation에서 직접 처리)
     const skipAutoGen = asBoolean(input.skipAutoGenerate);
-    const tourFormat = asString(tourData.format);
-    const isFullLeagueFormat = tourFormat === "full_league" || tourData.formatType === "round_robin";
-    if (!isFullLeagueFormat && !skipAutoGen) {
-      const tourStagesTyped = tourData.stages as Array<{ id: string; type?: string }> | undefined;
-      const qualifyingStage = tourStagesTyped?.find(s => s.type === "qualifying");
-      if (qualifyingStage) {
-        const qualMatches = allMatches.filter(m => m.stageId === qualifyingStage.id);
-        const qualAllDone = qualMatches.length > 0 && qualMatches.every(m => m.status === "completed");
-        if (qualAllDone) {
-          // 결승이 아직 없는 경우에만 자동 생성
-          const finalsExist = allMatches.some(m => {
-            const sid = m.stageId ? asString(m.stageId) : undefined;
-            return sid && sid.includes("finals");
-          });
-          if (!finalsExist) {
-            // 진출 인원·와일드카드·3/4위전·5~8위전·순위 결정전은 대회 규칙에서 generate_finals가 직접 읽는다 (강제하지 않음)
-            const genResult = await executeTool("generate_finals", {
-              tournamentId: tid,
-              resolveTiesByLot: true,
-            });
-            const genParsed = JSON.parse(genResult);
-            if (genParsed.success) {
-              results.push({ match: "결승 자동 생성", score: "", winner: `${genParsed.matchCount}경기 생성` });
-              // 결승 경기 시뮬레이션
-              const simResult = await executeTool("simulate_matches", { tournamentId: tid, skipAutoGenerate: true });
-              const simParsed = JSON.parse(simResult);
-              if (simParsed.success) {
-                results.push({ match: "결승 시뮬레이션", score: "", winner: `${simParsed.count}경기 완료` });
-              }
-            }
-          }
+    for (const d of skipAutoGen ? [] : simDivisions) {
+      const tourFormat = asString(d.view.format);
+      const isFullLeagueFormat = tourFormat === "full_league" || d.view.formatType === "round_robin";
+      if (isFullLeagueFormat) continue;
+      const qualifyingStage = toList<{ id: string; type?: string }>(d.view.stages).find(s => s && s.type === "qualifying");
+      if (!qualifyingStage) continue;
+      const divisionMatches = matchesOfDivision(tourData, allMatches, d.id);
+      const qualMatches = divisionMatches.filter(m => m.stageId === qualifyingStage.id);
+      const qualAllDone = qualMatches.length > 0 && qualMatches.every(m => m.status === "completed");
+      if (!qualAllDone) continue;
+      // 결승이 아직 없는 경우에만 자동 생성
+      const finalsExist = divisionMatches.some(m => {
+        const sid = m.stageId ? asString(m.stageId) : undefined;
+        return sid && sid.includes("finals");
+      });
+      if (finalsExist) continue;
+      // 진출 인원·와일드카드·3/4위전·5~8위전·순위 결정전은 대회 규칙에서 generate_finals가 직접 읽는다 (강제하지 않음)
+      const genResult = await executeTool("generate_finals", {
+        tournamentId: tid,
+        ...(simMulti ? { divisionId: d.id } : {}),
+        resolveTiesByLot: true,
+      });
+      const genParsed = JSON.parse(genResult);
+      if (genParsed.success) {
+        results.push({ match: "결승 자동 생성", score: "", winner: `${genParsed.matchCount}경기 생성` });
+        // 결승 경기 시뮬레이션
+        const simResult = await executeTool("simulate_matches", { tournamentId: tid, skipAutoGenerate: true });
+        const simParsed = JSON.parse(simResult);
+        if (simParsed.success) {
+          results.push({ match: "결승 시뮬레이션", score: "", winner: `${simParsed.count}경기 완료` });
         }
       }
     }

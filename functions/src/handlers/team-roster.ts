@@ -6,6 +6,7 @@
  */
 import { db, asString } from "../db-helpers";
 import { resolveCompetitionRules, resolveMatchScoring } from "../shared/rules/competitionRules";
+import { divisionsOfParticipant, hasDivisionNodes } from "../shared/rules/divisions";
 import { playersOnCourtOf } from "../shared/rules/serve";
 import { cleanRosterEntry, lineupPath, rosterOf, type LineupSide } from "../shared/rules/teamComposition";
 import { issueMessages, knownPlayersFrom, planLineupSubmit, planTeamRosterUpdate, type RosterPlayerInput, type StaffInput } from "../lib/team-ops";
@@ -21,7 +22,10 @@ export async function setTeamRoster(input: Record<string, unknown>): Promise<str
   ]);
   if (!teamSnap.exists()) return JSON.stringify({ error: `팀을 찾을 수 없습니다: ${teamId}` });
   const team = teamSnap.val() as Record<string, unknown>;
-  const rules = resolveCompetitionRules(tourSnap.val()).teamComposition;
+  // 부(M1d): 팀이 나가는 부의 규칙 층(명단 인원·혼성)을 읽는다 (부가 없거나 어느 부에도 없으면 대회 규칙)
+  const tourVal = tourSnap.val();
+  const teamDivision = divisionsOfParticipant(tourVal, teamId)[0]?.id;
+  const rules = resolveCompetitionRules(tourVal, teamDivision && hasDivisionNodes(tourVal) ? { divisionId: teamDivision } : undefined).teamComposition;
   const players = Array.isArray(input.players) ? (input.players as RosterPlayerInput[]) : undefined;
   const staff = Array.isArray(input.staff) ? (input.staff as StaffInput[]) : undefined;
   if (!players && !staff) return JSON.stringify({ error: "players 또는 staff 중 하나는 있어야 합니다." });
@@ -75,7 +79,7 @@ export async function submitLineup(input: Record<string, unknown>): Promise<stri
   const teamSnap = sideTeamId ? await db.ref(`teams/${tid}/${sideTeamId}`).once("value") : null;
   const roster = rosterOf((teamSnap?.val() as Record<string, unknown> | null) ?? (match[side] as Record<string, unknown> | undefined));
   const tournament = tourSnap.val();
-  const rules = resolveCompetitionRules(tournament, match.stageId).teamComposition;
+  const rules = resolveCompetitionRules(tournament, { stageId: match.stageId, divisionId: match.divisionId }).teamComposition;
   const n = playersOnCourtOf(resolveMatchScoring({ ...match, type: "team" }, tournament));
   const plan = planLineupSubmit(match, roster, {
     order: Array.isArray(input.order) ? input.order : [],

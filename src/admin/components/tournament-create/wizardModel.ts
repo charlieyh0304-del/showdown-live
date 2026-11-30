@@ -11,6 +11,7 @@ import { WIZARD_PRESETS } from '@shared/constants/presets';
 import { buildStagesFromWizard, calculateWildcard, mapToLegacyFormat } from '@shared/utils/tournament';
 import { resolveCompetitionRules } from '@shared/rules/competitionRules';
 import { clearDraftPaths, emptyDraft, legacyRuleFields, withDraft, type RulesDraft } from '../rules/rulesEditorModel';
+import { withInitialDivisions, type DivisionGender, type DivisionKind } from '@shared/rules/divisions';
 import type {
   BracketFormatType,
   MatchRules,
@@ -98,6 +99,11 @@ export interface WizardState {
   rulesDraft: RulesDraft;
   /** 관리자가 규칙을 확인했다고 표시했는가 (확인 전에는 미리보기로 넘어가지 않는다) */
   rulesConfirmed: boolean;
+  /**
+   * 부(M1d): 비우면 부 하나(기존 대회 모양). 이름을 넣은 부가 있으면 저장할 때 부마다 같은 형식(단계)으로 시작하고
+   * (withInitialDivisions) 대회 상세에서 부마다 참가자·형식·규칙을 바꾼다.
+   */
+  divisions: WizardDivision[];
 }
 
 export type Action =
@@ -108,7 +114,18 @@ export type Action =
   | { type: 'GO_TO_STEP'; step: number }
   | { type: 'ADD_SCHEDULE_DATE'; date: string }
   | { type: 'REMOVE_SCHEDULE_DATE'; date: string }
-  | { type: 'SET_RULES_DRAFT'; draft: RulesDraft };
+  | { type: 'SET_RULES_DRAFT'; draft: RulesDraft }
+  | { type: 'ADD_DIVISION' }
+  | { type: 'UPDATE_DIVISION'; index: number; patch: Partial<WizardDivision> }
+  | { type: 'REMOVE_DIVISION'; index: number }
+  | { type: 'MOVE_DIVISION'; index: number; direction: -1 | 1 };
+
+/** 마법사에서 정하는 부 (이름·개인/단체·성별 자격) */
+export interface WizardDivision {
+  name: string;
+  kind: DivisionKind;
+  gender: DivisionGender;
+}
 
 const INDIVIDUAL_SCORING: ScoringRules = { winScore: 11, setsToWin: 2, maxSets: 3, minLead: 2 };
 const TEAM_SCORING: ScoringRules = { winScore: 31, setsToWin: 1, maxSets: 1, minLead: 2 };
@@ -182,6 +199,7 @@ export function createDefaultState(today: string = localDateString()): WizardSta
     hasThirdPlaceMatch: true,
     rulesDraft: emptyDraft('ibsa'),
     rulesConfirmed: false,
+    divisions: [],
   };
 }
 
@@ -456,6 +474,20 @@ export function wizardReducer(state: WizardState, action: Action): WizardState {
     case 'SET_RULES_DRAFT':
       // 규칙을 바꾸면 다시 확인해야 한다
       return { ...state, rulesDraft: action.draft, rulesConfirmed: false };
+    case 'ADD_DIVISION':
+      return { ...state, divisions: [...state.divisions, { name: '', kind: isTeamWizard(state) ? 'team' : 'individual', gender: 'any' }] };
+    case 'UPDATE_DIVISION':
+      if (!state.divisions[action.index]) return state;
+      return { ...state, divisions: state.divisions.map((d, i) => (i === action.index ? { ...d, ...action.patch } : d)) };
+    case 'REMOVE_DIVISION':
+      return { ...state, divisions: state.divisions.filter((_, i) => i !== action.index) };
+    case 'MOVE_DIVISION': {
+      const j = action.index + action.direction;
+      if (!state.divisions[action.index] || j < 0 || j >= state.divisions.length) return state;
+      const next = [...state.divisions];
+      [next[action.index], next[j]] = [next[j], next[action.index]];
+      return { ...state, divisions: next };
+    }
     default:
       return state;
   }
@@ -466,6 +498,27 @@ export function skipsFormatStep(state: Pick<WizardState, 'tournamentMode'>): boo
 }
 
 // ===== 저장 문서 =====
+
+/** 마법사 부 입력칸 ID (검사 오류가 있으면 이 칸으로 초점을 옮긴다) */
+export const wizardDivisionFieldId = (i: number) => `wizard-division-name-${i}`;
+
+/** 마법사 부 목록의 문제: 이름 빈칸, 같은 이름 (부를 정하지 않으면 문제 없음) */
+export function wizardDivisionIssues(divisions: ReadonlyArray<WizardDivision>): Array<{ index: number; code: 'name_required' | 'duplicate_name' }> {
+  const out: Array<{ index: number; code: 'name_required' | 'duplicate_name' }> = [];
+  const seen = new Set<string>();
+  divisions.forEach((d, index) => {
+    const key = d.name.replace(/\s+/g, '').toLowerCase();
+    if (!key) out.push({ index, code: 'name_required' });
+    else if (seen.has(key)) out.push({ index, code: 'duplicate_name' });
+    seen.add(key);
+  });
+  return out;
+}
+
+/** 저장할 문서에 마법사의 부를 넣는다 (부가 없으면 그대로: 부 하나 = 기존 대회 모양) */
+export function withWizardDivisions<T extends object>(doc: T, divisions: ReadonlyArray<WizardDivision>, now: number): T {
+  return withInitialDivisions(doc as T & Record<string, unknown>, divisions.map(d => ({ name: d.name, kind: d.kind, eligibility: { gender: d.gender } })), now);
+}
 
 export type NewTournament = Omit<Tournament, 'id' | 'createdAt' | 'updatedAt'>;
 

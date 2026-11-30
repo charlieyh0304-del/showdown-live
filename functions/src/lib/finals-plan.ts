@@ -29,6 +29,8 @@ import { customPairingOrder } from "../shared/rules/progression";
 type Data = Record<string, unknown>;
 
 export interface FinalsPlanInput {
+  /** 새로 만들 본선 단계 ID (부가 있는 대회는 부마다 달라야 한다, M1d). 없으면 stage_finals_{tid} */
+  finalsStageId?: string;
   advancePerGroup?: number;
   wildcardCount?: number;
   /** 없으면 대회 규칙(finalRanking.thirdPlace) */
@@ -95,7 +97,7 @@ export function planFinals(
   const stages = toList<Data>(tour.stages).filter(s => s && typeof s === "object");
   const qualStage = stages.find(s => s.type === "qualifying");
   const existingFinals = stages.find(s => s.type === "finals");
-  const finalsStageId = str(existingFinals?.id) || `stage_finals_${tid}`;
+  const finalsStageId = str(existingFinals?.id) || input.finalsStageId || `stage_finals_${tid}`;
   const newStage = existingFinals ? null : { id: finalsStageId, type: "finals", name: "본선 토너먼트", format: "single_elimination", status: "pending", order: stages.length };
 
   const list = Object.entries(allMatches).map(([id, m]) => ({ id, ...m } as Data & { id: string }));

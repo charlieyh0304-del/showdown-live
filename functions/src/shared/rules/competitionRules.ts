@@ -13,7 +13,9 @@
  *
  * 우선순위(낮음 → 높음)
  *   기본값 → 프리셋(rules.presetId) → 레거시 대회 필드(gameConfig, teamMatchSettings, scoringRules,
- *   rankingMatchConfig, finalsConfig, tiebreakerRules) → tournament.rules → 레거시 stage.scoringRules → stage.rules
+ *   rankingMatchConfig, finalsConfig, tiebreakerRules) → tournament.rules → 부(division) rules(M1d, divisions/{did}/rules)
+ *   → 레거시 stage.scoringRules → stage.rules
+ * 부는 scope.divisionId, 없으면 단계가 속한 부, 없으면 부 보기(divisionView)의 activeDivisionId로 정한다.
  * 경기 점수 규칙은 그 위에 match.appliedScoringRules가 최우선이다.
  * 본선 토너먼트 경기는 라운드별 규칙(roundScoring, 예: 4강부터 5세트)이 스테이지 점수 규칙 위에 덮인다.
  * (= 기존 advancement.ts resolveScoringRules 순서: match → stage → tournament → 팀 31점 → gameConfig → 기본)
@@ -23,6 +25,7 @@
  */
 
 import { applyTeamCompositionLayer, DEFAULT_TEAM_COMPOSITION, type TeamCompositionRules } from './teamComposition';
+import { allStagesOf, divisionNode, divisionOfStageId, divisionView, hasDivisionNodes } from './divisions';
 
 export type MatchKind = 'individual' | 'team';
 
@@ -433,7 +436,19 @@ export interface TournamentLike {
   tiebreakerRules?: unknown;
   /** 레거시 단체전 설정 (teamSize = 코트 위 선수 수) */
   teamRules?: unknown;
+  /** 부 노드 (M1d, shared/rules/divisions.ts) */
+  divisions?: unknown;
+  /** 부 보기(divisionView)가 붙인 부 ID */
+  activeDivisionId?: unknown;
+  /**
+   * 규칙 편집기 전용(저장하지 않는다): 부 규칙 층을 편집할 때 rules = 부 규칙, inheritedRules = 그 아래 대회 규칙.
+   * 해석 순서는 부 노드가 있는 대회와 같다(대회 프리셋 → 레거시 → 대회 규칙 → 부 프리셋 → 부 규칙).
+   */
+  inheritedRules?: unknown;
 }
+
+/** 규칙 범위: 단계 ID 문자열 또는 { divisionId, stageId } */
+export type RulesScope = unknown | { divisionId?: unknown; stageId?: unknown };
 
 export interface MatchScoringLike {
   type?: unknown;
@@ -446,6 +461,8 @@ export interface MatchScoringLike {
   matchKey?: unknown;
   /** 경기 ID: 경기별 점수 규칙 id:<ID> */
   id?: unknown;
+  /** 부 (M1d): 부 규칙 층 */
+  divisionId?: unknown;
 }
 
 // ===== 기본값 =====
@@ -877,10 +894,13 @@ function legacyTournamentLayer(t: TournamentLike): CompetitionRulesInput {
   return layer;
 }
 
-/** 스테이지 ID로 스테이지를 찾는다. 정확히 없으면 접두사 스테이지(예: "{finals}_3rd" → finals)를 쓴다. */
+/**
+ * 스테이지 ID로 스테이지를 찾는다. 정확히 없으면 접두사 스테이지(예: "{finals}_3rd" → finals)를 쓴다.
+ * 부가 있는 대회는 모든 부의 단계에서 찾는다(단계 ID는 대회 전체에서 하나뿐).
+ */
 export function findStage(t: TournamentLike | null | undefined, stageId: unknown): Record<string, unknown> | null {
   if (!t || typeof stageId !== 'string' || !stageId) return null;
-  const stages = toList<unknown>(t.stages).filter(isObject);
+  const stages = hasDivisionNodes(t) ? allStagesOf(t) : toList<unknown>(t.stages).filter(isObject);
   const exact = stages.find(s => s.id === stageId);
   if (exact) return exact;
   let best: Record<string, unknown> | null = null;
@@ -891,14 +911,37 @@ export function findStage(t: TournamentLike | null | undefined, stageId: unknown
   return best;
 }
 
+function scopeOf(scope: RulesScope): { stageId: unknown; divisionId: unknown } {
+  if (isObject(scope)) return { stageId: scope.stageId, divisionId: scope.divisionId };
+  return { stageId: scope, divisionId: undefined };
+}
+
+/** 규칙을 읽을 부: 지정 → 단계의 부 → 부 보기의 부 (부가 없는 대회는 null) */
+export function rulesDivisionOf(t: TournamentLike | null | undefined, scope?: RulesScope): string | null {
+  if (!t || !hasDivisionNodes(t)) return null;
+  const { stageId, divisionId } = scopeOf(scope);
+  if (typeof divisionId === 'string' && divisionId && divisionNode(t, divisionId)) return divisionId;
+  const byStage = typeof stageId === 'string' && stageId ? divisionOfStageId(t, stageId) : null;
+  if (byStage) return byStage;
+  return typeof t.activeDivisionId === 'string' && divisionNode(t, t.activeDivisionId) ? t.activeDivisionId : null;
+}
+
 /**
- * 대회(와 선택적 스테이지)의 유효 규칙. 항상 완전한 규칙 객체를 돌려준다.
+ * 대회(와 선택적 부·스테이지)의 유효 규칙. 항상 완전한 규칙 객체를 돌려준다.
+ * scope: 단계 ID 문자열 또는 { divisionId, stageId }.
  * 순위는 저장하지 않고 이 규칙으로 계산하므로, 규칙을 바꾸면 화면의 순위가 바로 다시 계산된다.
  */
-export function resolveCompetitionRules(tournament: TournamentLike | null | undefined, stageId?: unknown): CompetitionRules {
+export function resolveCompetitionRules(tournament: TournamentLike | null | undefined, scope?: RulesScope): CompetitionRules {
   let rules = DEFAULT_COMPETITION_RULES;
-  const t = tournament || {};
-  const tRules = isObject(t.rules) ? t.rules : null;
+  const raw = tournament || {};
+  const { stageId } = scopeOf(scope);
+  const did = rulesDivisionOf(raw, scope);
+  // 부의 레거시 필드(finalsConfig 등)와 단계는 부 보기에서 읽는다
+  const t = did ? divisionView(raw as Record<string, unknown>, did) as TournamentLike : raw;
+  // 규칙 편집기의 부 층 편집(inheritedRules): t.rules가 부 규칙, inheritedRules가 그 아래 대회 규칙이다
+  const inherited = isObject(t.inheritedRules) ? t.inheritedRules : null;
+  const ownRules = isObject(t.rules) ? t.rules : null;
+  const tRules = inherited ?? ownRules;
   const presetId = tRules && typeof tRules.presetId === 'string' ? tRules.presetId : null;
   if (presetId && RULES_PRESETS[presetId]) {
     rules = applyRulesLayer(rules, RULES_PRESETS[presetId].rules);
@@ -906,6 +949,13 @@ export function resolveCompetitionRules(tournament: TournamentLike | null | unde
   }
   rules = applyRulesLayer(rules, legacyTournamentLayer(t));
   if (tRules) rules = applyRulesLayer(rules, tRules);
+  const dRules = inherited ? ownRules : did ? divisionNode(raw, did)?.rules : null;
+  if (isObject(dRules)) {
+    // 부 규칙의 프리셋은 대회 프리셋을 바꾼다 (프리셋 다음 부 덮어쓰기)
+    const dPreset = typeof dRules.presetId === 'string' ? dRules.presetId : null;
+    if (dPreset && dPreset !== presetId && RULES_PRESETS[dPreset]) rules = { ...applyRulesLayer(rules, RULES_PRESETS[dPreset].rules), presetId: dPreset };
+    rules = applyRulesLayer(rules, dRules);
+  }
   const stage = findStage(t, stageId);
   if (stage) {
     // 레거시 stage.scoringRules: 목표 점수·세트 수가 있을 때만 쓴다. 원래 값을 넘겨 0/null(끔)도 반영한다.
@@ -923,7 +973,7 @@ export function resolveCompetitionRules(tournament: TournamentLike | null | unde
 export function resolveMatchScoring(match: MatchScoringLike, tournament: TournamentLike | null | undefined): ScoringRuleSet {
   const applied = scoringFrom(match.appliedScoringRules);
   if (applied) return applied;
-  const rules = resolveCompetitionRules(tournament, match.stageId);
+  const rules = resolveCompetitionRules(tournament, { stageId: match.stageId, divisionId: match.divisionId });
   const kind = matchKindOf(match.type);
   let out = rules.scoring[kind];
   const size = matchRoundSize(match);
@@ -1083,7 +1133,8 @@ export function setWinsByRules(sets: ReadonlyArray<SetResultLike | null | undefi
 
 /** 대회 전체 또는 어느 스테이지든 동률 기준에 나이(출생 연도)가 있는가 (관리자 화면의 출생 연도 입력을 보여 줄지) */
 export function usesAgeTiebreak(t: TournamentLike | null | undefined): boolean {
-  const scopes: Array<string | undefined> = [undefined, ...toList<unknown>(t?.stages).filter(isObject).map(s => (typeof s.id === 'string' ? s.id : undefined))];
+  const stages = t && hasDivisionNodes(t) ? allStagesOf(t) : toList<unknown>(t?.stages).filter(isObject);
+  const scopes: Array<string | undefined> = [undefined, ...stages.map(s => (typeof s.id === 'string' ? s.id : undefined))];
   return scopes.some(sid => resolveCompetitionRules(t, sid).tiebreak.criteria.some(c => AGE_CRITERIA.includes(c)));
 }
 

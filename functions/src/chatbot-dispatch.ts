@@ -5,6 +5,7 @@
  * 2. 쓰기 도구 중 확인이 필요한 호출(chatbot-confirm.ts) → confirmToken이 없으면 실행하지 않고 미리보기 + 토큰을 돌려준다.
  *    confirmToken이 있으면 같은 관리자·같은 도구·같은 인자인지 확인하고(한 번만) 실행한다.
  * 3. 쓰기 도구 실행 결과는 감사 기록(auditLog/{tid})에 남긴다.
+ * 0. 먼저 부(division) 인자를 정한다(chatbot-divisions.ts): 부가 여러 개인데 정하지 않으면 실행하지 않고 묻게 한다.
  * 관리자 화면의 '적용'/'취소' 버튼은 applyConfirmed/cancelConfirmed로 모델 없이 저장된 인자를 그대로 실행·취소한다.
  * Firebase 연결은 DispatchDeps로 주입한다(chatbot-firebase-deps.ts, 테스트는 메모리).
  */
@@ -13,6 +14,7 @@ import {
   type AuditEntry, type ConfirmStore,
 } from "./chatbot-safety";
 import { confirmationFor, type Getter } from "./chatbot-confirm";
+import { resolveToolDivision } from "./chatbot-divisions";
 
 type Data = Record<string, unknown>;
 
@@ -47,7 +49,11 @@ async function runWrite(name: string, input: Data, uid: string, deps: DispatchDe
   return result;
 }
 
-export async function dispatchTool(name: string, input: Data, ctx: { uid: string | null }, deps: DispatchDeps): Promise<DispatchResult> {
+export async function dispatchTool(name: string, rawInput: Data, ctx: { uid: string | null }, deps: DispatchDeps): Promise<DispatchResult> {
+  // 부(M1d): divisionId를 정한다(이름 → ID, 하나뿐이면 채움, 여럿인데 없으면 묻기). 확인 토큰 해시도 정한 인자로.
+  const gate = await resolveToolDivision(name, rawInput, deps.get);
+  if (!gate.ok) return { result: gate.result };
+  const input = gate.input;
   if (!isWriteTool(name)) return { result: await deps.execute(name, input) };
   if (!ctx.uid) return { result: JSON.stringify({ error: "로그인한 관리자만 바꿀 수 있습니다.", code: "unauthenticated" }) };
   const token = typeof input.confirmToken === "string" ? input.confirmToken : "";

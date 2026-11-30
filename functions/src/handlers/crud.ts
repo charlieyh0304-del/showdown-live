@@ -4,6 +4,8 @@
 import { db, hashPinPBKDF2 } from "../db-helpers";
 import { cleanRosterEntry, staffOf } from "../shared/rules/teamComposition";
 import { rosterForLegacyMembers } from "../lib/team-ops";
+import { divisionScope } from "../lib/division-scope";
+import { hasDivisionNodes, listDivisions, planSetEntries } from "../shared/rules/divisions";
 
 // ===== Courts =====
 export async function addCourt(name: string, location?: string): Promise<string> {
@@ -105,7 +107,8 @@ export async function updatePlayer(pid: string, ptid: string | undefined, fields
 }
 
 // ===== Teams =====
-export async function addTeam(ttid: string, name: string, memberIds: string[], memberNames: string[], coachName?: string): Promise<string> {
+/** 부(M1d): 부가 있는 대회면 고른 부(divisionId, 없으면 첫 단체 부)의 참가자로도 넣는다 */
+export async function addTeam(ttid: string, name: string, memberIds: string[], memberNames: string[], coachName?: string, divisionId?: string): Promise<string> {
   const ids = memberIds || [];
   const names = memberNames || [];
   if (ids.length === 0 && names.length === 0) {
@@ -120,6 +123,13 @@ export async function addTeam(ttid: string, name: string, memberIds: string[], m
   };
   if (coachName) teamPayload.coachName = coachName;
   await tRef.set(teamPayload);
+  const raw = (await db.ref(`tournaments/${ttid}`).once("value")).val() as Record<string, unknown> | null;
+  if (raw && hasDivisionNodes(raw)) {
+    const teamDivision = divisionId || listDivisions(raw).find(d => d.kind === "team")?.id || "";
+    const scope = divisionScope(raw, teamDivision);
+    const plan = planSetEntries(scope.raw, scope.did, [tRef.key!]);
+    if (plan.ok) await db.ref(`tournaments/${ttid}`).update(plan.updates);
+  }
   return JSON.stringify({ success: true, teamId: tRef.key, message: `팀 "${name}" 추가 완료${coachName ? ` (코치: ${coachName})` : ""}` });
 }
 
@@ -144,6 +154,11 @@ export async function updateTeam(tid: string, teamId: string, fields: Record<str
 
 export async function deleteTeam(tid: string, teamId: string): Promise<string> {
   await db.ref(`teams/${tid}/${teamId}`).remove();
+  // 부(M1d): 부 참가자 목록에서도 뺀다
+  const divs = (await db.ref(`tournaments/${tid}/divisions`).once("value")).val() as Record<string, unknown> | null;
+  const bulk: Record<string, unknown> = {};
+  for (const did of Object.keys(divs ?? {})) bulk[`tournaments/${tid}/divisions/${did}/entries/${teamId}`] = null;
+  if (Object.keys(bulk).length > 0) await db.ref().update(bulk);
   return JSON.stringify({ success: true, message: "팀 삭제 완료" });
 }
 

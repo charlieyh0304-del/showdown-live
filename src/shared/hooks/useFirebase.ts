@@ -42,6 +42,21 @@ export async function releaseFlowGeneration(tournamentId: string, stageId: strin
 // Prevents rapid writes from overwhelming Firebase (max 10 writes/sec per path)
 const writeTimestamps = new Map<string, number[]>();
 // exported for use by consumers that need rate-limiting
+/**
+ * 여러 경로를 한 번에 쓴다 (루트 기준 다중 경로 갱신, 동시성 검사 없음).
+ * 부(M1d) 참가자 목록·부 팀처럼 경로가 겹치지 않는 추가·삭제에 쓴다.
+ */
+export async function writeRootPaths(updates: Record<string, unknown>): Promise<boolean> {
+  if (Object.keys(updates).length === 0) return true;
+  try {
+    await update(ref(database), stripUndefined(updates));
+    return true;
+  } catch (err) {
+    console.error('[writeRootPaths] failed:', err);
+    return false;
+  }
+}
+
 export function canWrite(path: string, maxPerSecond = 10): boolean {
   const now = Date.now();
   const timestamps = writeTimestamps.get(path) || [];
@@ -198,6 +213,16 @@ function normalizeMatchArrays(m: Record<string, unknown>): void {
 
 // Normalize all known array fields on a Tournament object from Firebase
 function normalizeTournamentArrays(t: Record<string, unknown>): void {
+  normalizeStageArrays(t);
+  // 부(M1d): 부마다 stages·seeds가 있다
+  if (t.divisions && typeof t.divisions === 'object') {
+    for (const d of Object.values(t.divisions as Record<string, unknown>)) {
+      if (d && typeof d === 'object') normalizeStageArrays(d as Record<string, unknown>);
+    }
+  }
+}
+
+function normalizeStageArrays(t: Record<string, unknown>): void {
   if (t.stages && !Array.isArray(t.stages)) t.stages = Object.values(t.stages as object);
   if (t.seeds && !Array.isArray(t.seeds)) t.seeds = Object.values(t.seeds as object);
   // Normalize nested stage arrays
@@ -567,7 +592,7 @@ export function useMatches(tournamentId: string | null, limit?: number) {
     const entries = newMatches.map((match, i) => ({ key: options.keys?.[i] || push(ref(database, basePath)).key!, match }));
     const existingSnap = await get(ref(database, basePath));
     const existingData = existingSnap.val() as Record<string, Partial<Match>> | null;
-    const updates = buildMatchesBulkUpdate(existingData, entries, options.replaceStages);
+    const updates = buildMatchesBulkUpdate(existingData, entries, options.replaceStages, options.inScope);
     if (Object.keys(updates).length > 0) {
       // Multi-path update: matches outside the scope are never rewritten
       await update(ref(database, basePath), updates);
@@ -764,12 +789,16 @@ export function useTournamentLocalPlayers(tournamentId: string | null) {
     await remove(ref(database, `tournamentPlayers/${tournamentId}/${id}`));
   }, [tournamentId]);
 
-  const addPlayersFromGlobal = useCallback(async (globalPlayers: Player[]) => {
-    if (!tournamentId) return;
+  /** 전체 선수에서 가져오기. 새 대회 선수 ID를 돌려준다(부 참가자로 넣을 때 쓴다, M1d). 성별은 부 자격 검사에 쓴다. */
+  const addPlayersFromGlobal = useCallback(async (globalPlayers: Player[]): Promise<string[]> => {
+    if (!tournamentId) return [];
+    const keys: string[] = [];
     for (const p of globalPlayers) {
       const newRef = push(ref(database, `tournamentPlayers/${tournamentId}`));
-      await set(newRef, { name: p.name, club: p.club || '', class: p.class || '', createdAt: Date.now() });
+      await set(newRef, { name: p.name, club: p.club || '', class: p.class || '', ...(p.gender ? { gender: p.gender } : {}), createdAt: Date.now() });
+      if (newRef.key) keys.push(newRef.key);
     }
+    return keys;
   }, [tournamentId]);
 
   return { players, loading, addPlayer, updatePlayer, deletePlayer, addPlayersFromGlobal };

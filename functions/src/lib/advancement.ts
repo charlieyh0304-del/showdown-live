@@ -148,7 +148,7 @@ export type WalkoverSetsFor = (m: MatchData, winnerSide: Side, winnerId: string)
 /** 대회 규칙으로 부전승 세트를 만든다 (기본: 세트 목표 점수 : 0 × 이겨야 하는 세트 수) */
 export function walkoverSetsForTournament(tournament: MatchData | null | undefined): WalkoverSetsFor {
   return (m, winnerSide, winnerId) => {
-    const rules: CompetitionRules = resolveCompetitionRules(tournament, m.stageId);
+    const rules: CompetitionRules = resolveCompetitionRules(tournament, { stageId: m.stageId, divisionId: m.divisionId });
     return buildByeSets(resolveMatchScoring(m, tournament), rules, winnerSide, winnerId);
   };
 }

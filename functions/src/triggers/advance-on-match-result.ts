@@ -57,7 +57,9 @@ export const advanceOnMatchResult = onValueWritten(
     const after = event.data.after.exists() ? event.data.after.val() as MatchData : null;
     const report = await processMatchWrite(createStore(tournamentId), matchId, before, after, Date.now());
     if (flowCheckNeeded(before, after)) {
-      const flow = await generateReadyFlowStages(createFlowStore(tournamentId), tournamentId, Date.now(), { respectOptOut: true });
+      // 부(M1d): 경기의 부만 다시 본다 (부를 적지 않은 옛 경기는 모든 부)
+      const divisionId = typeof after?.divisionId === "string" ? after.divisionId : typeof before?.divisionId === "string" ? before.divisionId : undefined;
+      const flow = await generateReadyFlowStages(createFlowStore(tournamentId), tournamentId, Date.now(), { respectOptOut: true, divisionId });
       if (flow.generated.length > 0) logger.info(`[advanceOnMatchResult] flow ${tournamentId}/${matchId}`, { generated: flow.generated });
     }
     if (report.skipped === "irrelevant") return;

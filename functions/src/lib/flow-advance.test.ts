@@ -193,3 +193,59 @@ describe("legacy adapter vs the real legacy generator (planFinals)", () => {
     expect(viaFlow).toEqual(legacyR1);
   });
 });
+
+// ===== 부(M1d): 부마다 따로 진출 =====
+describe("flow advance per division (M1d)", () => {
+  const divided = (): Data => {
+    const men = upperLower();
+    return {
+      name: "T", status: "in_progress", type: "individual",
+      divisions: {
+        men: { name: "남자부", order: 0, stages: men.stages },
+        women: {
+          name: "여자부", order: 1,
+          stages: [
+            { id: "wq", name: "여자 예선", type: "qualifying", order: 0, groups: [{ id: "W", name: "W조", playerIds: ["w1", "w2", "w3"] }] },
+            { id: "wf", name: "여자 결승", order: 1, flow: { generator: "round_robin", groups: [
+              { id: "wf1", name: "결승", entrants: [{ kind: "rank", stageId: "wq", groupId: "W", rank: 1 }, { kind: "rank", stageId: "wq", groupId: "W", rank: 2 }] },
+            ] } },
+          ],
+        },
+      },
+    };
+  };
+  const womenPending = (): Record<string, Data> => ({
+    W1: { ...win("W", "w1", "w2"), stageId: "wq", divisionId: "women" },
+    W2: { ...win("W", "w1", "w3"), stageId: "wq", divisionId: "women", status: "pending", winnerId: null, sets: [] },
+  });
+
+  it("a women result only re-checks the women division; men groups generate only in the men division with divisionId", async () => {
+    const tour = divided();
+    const store = memoryStore(tour, { ...groupMatches(["A", "B", "C", "D"]), ...womenPending() });
+    const onlyWomen = await generateReadyFlowStages(store, "t", 1, { respectOptOut: true, divisionId: "women" });
+    expect(onlyWomen.generated).toEqual([]);
+    const all = await generateReadyFlowStages(store, "t", 2, { respectOptOut: true });
+    expect(all.generated.map(g => g.stageId).sort()).toEqual(["up", "up"]);
+    const created = Object.values(store.matches).filter(m => m.stageId === "up");
+    expect(created.length).toBeGreaterThan(0);
+    expect(created.every(m => m.divisionId === "men")).toBe(true);
+    // 여자부가 끝나면 여자부만
+    store.matches.W2 = { ...win("W", "w1", "w3"), stageId: "wq", divisionId: "women" };
+    store.matches.W3 = { ...win("W", "w2", "w3"), stageId: "wq", divisionId: "women" };
+    const w = await generateReadyFlowStages(store, "t", 3, { respectOptOut: true, divisionId: "women" });
+    expect(w.generated.map(g => g.stageId)).toEqual(["wf"]);
+    expect(Object.values(store.matches).filter(m => m.stageId === "wf").every(m => m.divisionId === "women")).toBe(true);
+  });
+
+  it("an unknown divisionId falls back to every division instead of the first one", async () => {
+    const tour = divided();
+    const womenDone: Record<string, Data> = {
+      W1: { ...win("W", "w1", "w2"), stageId: "wq", divisionId: "women" },
+      W2: { ...win("W", "w1", "w3"), stageId: "wq", divisionId: "women" },
+      W3: { ...win("W", "w2", "w3"), stageId: "wq", divisionId: "women" },
+    };
+    const store = memoryStore(tour, { ...groupMatches(["A", "B", "C", "D"]), ...womenDone });
+    const r = await generateReadyFlowStages(store, "t", 1, { respectOptOut: true, divisionId: "gone" });
+    expect(r.generated.map(g => g.stageId).sort()).toEqual(["up", "up", "wf"]);
+  });
+});

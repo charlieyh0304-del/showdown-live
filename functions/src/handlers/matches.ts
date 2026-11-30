@@ -3,6 +3,7 @@
  */
 import { db } from "../db-helpers";
 import { defaultMatchType, planMatchUpdate } from "../lib/match-update";
+import { allStagesOf, divisionNode, divisionOfStageId, divisionView, hasDivisionNodes, primaryDivisionId } from "../shared/rules/divisions";
 
 export async function addMatch(input: Record<string, unknown>): Promise<string> {
   if (!input.tournamentId || typeof input.tournamentId !== "string") {
@@ -13,11 +14,10 @@ export async function addMatch(input: Record<string, unknown>): Promise<string> 
     return JSON.stringify({ error: "해당 대회를 찾을 수 없습니다." });
   }
   // Fix 3: Orphaned match prevention — verify stageId exists in tournament.stages[]
+  // 부(M1d): 모든 부의 단계에서 찾는다
+  const rawTour = (tCheckSnap.val() ?? {}) as Record<string, unknown>;
   if (input.stageId && typeof input.stageId === "string") {
-    const tData = tCheckSnap.val() as { stages?: Array<{ id: string }> } | null;
-    const stages = tData?.stages;
-    const stageList = Array.isArray(stages) ? stages : (stages ? Object.values(stages) : []);
-    const found = (stageList as Array<{ id: string }>).some((s) => s && s.id === input.stageId);
+    const found = allStagesOf(rawTour).some((s) => s && s.id === input.stageId);
     if (!found) {
       return JSON.stringify({ error: `해당 스테이지(${input.stageId})가 대회에 존재하지 않습니다.` });
     }
@@ -28,7 +28,11 @@ export async function addMatch(input: Record<string, unknown>): Promise<string> 
     return JSON.stringify({ error: "player1Id/player2Id (또는 team1Id/team2Id)가 모두 필요합니다." });
   }
   const now = Date.now();
-  const tData = tCheckSnap.val() as Record<string, unknown> | null;
+  // 부: 지정한 부 → 단계의 부 → 첫 부. 경기 type 기본값은 부 종류를 따른다.
+  const multi = hasDivisionNodes(rawTour);
+  const wanted = typeof input.divisionId === "string" && divisionNode(rawTour, input.divisionId) ? input.divisionId : "";
+  const did = multi ? (wanted || divisionOfStageId(rawTour, input.stageId) || primaryDivisionId(rawTour)) : "";
+  const tData = (did ? divisionView(rawTour, did) : rawTour) as Record<string, unknown> | null;
   // 경기 type 기본값 = 대회 type (단체·랜덤팀 대회면 team): 규칙(31점 등)과 순위 집계가 맞게
   const matchType = defaultMatchType(tData?.type, input.matchType, !!(input.team1Id || input.team2Id));
   const newRef = db.ref(`matches/${input.tournamentId}`).push();
@@ -53,6 +57,7 @@ export async function addMatch(input: Record<string, unknown>): Promise<string> 
     createdAt: now,
     ...(input.groupId ? { groupId: input.groupId } : {}),
     ...(input.stageId ? { stageId: input.stageId } : {}),
+    ...(did ? { divisionId: did } : {}),
   });
   return JSON.stringify({ success: true, matchId: newRef.key, message: `${input.player1Name} vs ${input.player2Name} 경기 추가` });
 }

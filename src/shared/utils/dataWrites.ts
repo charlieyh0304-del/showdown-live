@@ -90,6 +90,11 @@ export interface MatchesBulkOptions {
    * 미리 만든 키를 넘긴다. 없으면 push 키를 새로 만든다.
    */
   keys?: readonly string[];
+  /**
+   * 교체 범위를 더 좁힌다(부, M1d): 이 함수가 false인 기존 경기는 지우지 않는다.
+   * 부 하나의 대진을 다시 만들 때 다른 부의 같은 stageId('' 포함) 경기를 지우지 않게 한다.
+   */
+  inScope?: (match: Partial<Match>) => boolean;
 }
 
 /**
@@ -102,6 +107,7 @@ export function buildMatchesBulkUpdate(
   existing: Record<string, Partial<Match>> | null,
   newMatches: Array<{ key: string; match: Omit<Match, 'id'> }>,
   scope: StageReplaceScope,
+  inScope?: (match: Partial<Match>) => boolean,
 ): Record<string, unknown> {
   const updates: Record<string, unknown> = {};
   if (existing) {
@@ -109,6 +115,7 @@ export function buildMatchesBulkUpdate(
     for (const [key, match] of Object.entries(existing)) {
       if (!match || match.status !== 'pending') continue;
       if (stages && !stages.has(matchStageKey(match))) continue;
+      if (inScope && !inScope(match)) continue;
       updates[key] = null;
     }
   }

@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { showWarning } from '@shared/utils/toast';
@@ -12,6 +12,7 @@ import {
   useReferees,
   useCourts,
   useSchedule,
+  writeRootPaths,
 } from '@shared/hooks/useFirebase';
 import { simulateTournament } from '@shared/utils/simulation';
 import { notifyTournamentWrite } from '@shared/utils/dataWrites';
@@ -25,12 +26,21 @@ import RulesTab from '../components/tournament-detail/RulesTab';
 import StageFlowTab from '../components/tournament-detail/StageFlowTab';
 import AuditLogPanel from '../components/tournament-detail/AuditLogPanel';
 import AdvancementConflictsPanel from '../components/tournament-detail/AdvancementConflictsPanel';
+import DivisionManager from '../components/tournament-detail/DivisionManager';
+import DivisionEntries from '../components/tournament-detail/DivisionEntries';
+import DivisionSubRankings from '@shared/components/DivisionSubRankings';
+import { listDivisions } from '@shared/rules/divisions';
+import {
+  adminDivisionScope, divisionPlayers, divisionTeamsWrite, eligibilityIssueText, entrantEligibilityIssues, entryPaths, removePlayerFromDivision, tournamentYear,
+} from '@shared/utils/divisionScope';
 
-import type { Match } from '@shared/types';
+import type { Match, Player, Team } from '@shared/types';
+import type { MatchesBulkOptions } from '@shared/utils/dataWrites';
 
-type TabKey = 'players' | 'bracket' | 'flow' | 'schedule' | 'status' | 'ranking' | 'rules';
+type TabKey = 'divisions' | 'players' | 'bracket' | 'flow' | 'schedule' | 'status' | 'ranking' | 'rules';
 
 const TAB_KEYS: { key: TabKey; labelKey: string }[] = [
+  { key: 'divisions', labelKey: 'admin.tournamentDetail.tabs.divisions' },
   { key: 'players', labelKey: 'admin.tournamentDetail.tabs.players' },
   { key: 'bracket', labelKey: 'admin.tournamentDetail.tabs.bracket' },
   { key: 'flow', labelKey: 'admin.tournamentDetail.tabs.flow' },
@@ -61,6 +71,19 @@ export default function TournamentDetail() {
   const { referees, addReferee, updateReferee } = useReferees();
   const { courts, addCourt } = useCourts();
   const { schedule, setScheduleBulk, updateScheduleSlot } = useSchedule(id ?? null);
+  // 부(M1d): 고른 부 하나를 '그 부만 있는 대회'처럼 탭에 넘긴다. 부가 없는 기존 대회는 모두 그대로 통과한다.
+  const [divisionId, setDivisionId] = useState<string | null>(null);
+  const scope = useMemo(() => (tournament ? adminDivisionScope(tournament, divisionId) : null), [tournament, divisionId]);
+  const scoped = useMemo(() => {
+    if (!tournament || !scope) return null;
+    const teamsIn = scope.multi ? scope.entrantsOf(teams) : teams;
+    return {
+      tournament: scope.view,
+      matches: scope.matchesOf(matches),
+      players: scope.multi ? divisionPlayers(tournament, scope.did, tournamentPlayers, teams) : tournamentPlayers,
+      teams: teamsIn,
+    };
+  }, [tournament, scope, matches, tournamentPlayers, teams]);
 
   // 대회 설정에서 기본 참가자 수 추론 (tournament 로드 후 1회) - 빈 값 유지, 힌트만 제공
   useEffect(() => {
@@ -87,10 +110,55 @@ export default function TournamentDetail() {
     );
   }
 
-  const isTeamType = tournament.type === 'team' || tournament.type === 'randomTeamLeague';
+  const s = scoped!;
+  const sc = scope!;
+  const view = s.tournament;
+  const isTeamType = view.type === 'team' || view.type === 'randomTeamLeague';
+  const tid = tournament.id;
+
+  // ===== 부 범위 쓰기 (부가 없는 대회는 원래 함수 그대로) =====
+  const updateTournamentScoped = (data: Record<string, unknown>) => updateTournament(sc.scopeUpdate(data));
+  const setMatchesBulkScoped = (ms: Omit<Match, 'id'>[], options: MatchesBulkOptions) =>
+    sc.multi ? setMatchesBulk(ms.map(m => sc.stamp(m)), { ...options, inScope: options.inScope ?? sc.inScope }) : setMatchesBulk(ms, options);
+  const addMatchScoped = (m: Omit<Match, 'id'>) => addMatch(sc.multi ? sc.stamp(m) : m);
+  const setTeamsBulkScoped = async (next: Team[]) => {
+    if (!sc.multi) return setTeamsBulk(next);
+    await writeRootPaths(divisionTeamsWrite(tid, tournament, sc.did, teams, next).updates);
+  };
+  /** 부 자격(성별·등급)에 맞지 않는 선수를 넣을 때 확인을 받는다 */
+  const confirmEligible = async (people: Array<Pick<Player, 'name' | 'gender' | 'class'>>): Promise<boolean> => {
+    if (!sc.multi || !sc.division || sc.division.kind === 'team') return true;
+    const issues = people.flatMap((p, i) => entrantEligibilityIssues(sc.division!, { id: `new${i}`, ...p }, [], tournamentYear(tournament)));
+    if (issues.length === 0) return true;
+    return showConfirm({ message: [t('admin.divisions.entries.ineligibleConfirm', { count: issues.length }), ...issues.map(x => eligibilityIssueText(x, t))].join('\n') });
+  };
+  const addTournamentPlayerScoped = async (p: Omit<Player, 'id' | 'createdAt'>) => {
+    if (!await confirmEligible([p])) return null;
+    const newId = await addTournamentPlayer(p);
+    if (newId && sc.multi) await writeRootPaths(entryPaths(tid, sc.did, [newId]));
+    return newId;
+  };
+  const addPlayersFromGlobalScoped = async (ps: Player[]) => {
+    if (!await confirmEligible(ps)) return;
+    const keys = await addPlayersFromGlobal(ps);
+    if (sc.multi) await writeRootPaths(entryPaths(tid, sc.did, keys));
+  };
+  const deleteTournamentPlayerScoped = async (playerId: string) => {
+    if (!sc.multi) return deleteTournamentPlayer(playerId);
+    // 다른 부에도 나가는 선수는 이 부의 참가자에서만 뺀다
+    await writeRootPaths(removePlayerFromDivision(tid, tournament, sc.did, playerId, teams).updates);
+  };
+  const divisions = listDivisions(tournament);
+  const allMatchList = matches;
 
   const handleSimulate = async () => {
     if (!tournament) return;
+    // 부(M1d): 고른 부만 시뮬레이션한다 (그 부의 참가자·경기, 새 경기에 부를 적는다)
+    const tournamentPlayers = s.players;
+    const teams = s.teams;
+    const setTeamsBulk = setTeamsBulkScoped;
+    const setMatchesBulk = setMatchesBulkScoped;
+    const addTournamentPlayer = addTournamentPlayerScoped;
     const hasExistingPlayers = tournamentPlayers.length > 0;
     const hasExistingReferees = referees.length > 0;
     const hasExistingTeams = isTeamType && teams.length > 0;
@@ -130,7 +198,7 @@ export default function TournamentDetail() {
     try {
       setSimProgress(t('admin.tournamentDetail.simulation.generatingData'));
       const sampleNames = getSampleNames();
-      const result = simulateTournament(tournament, playerCount, {
+      const result = simulateTournament(view, playerCount, {
         // 팀전+기존팀: 선수 정보는 팀에 포함되어 있으므로 별도 전달 불필요
         existingPlayers: (!hasExistingTeams && hasExistingPlayers) ? tournamentPlayers.map(p => ({ id: p.id, name: p.name })) : undefined,
         existingTeams: hasExistingTeams ? teams.map(t => ({ id: t.id, name: t.name, memberIds: t.memberIds || [], memberNames: t.memberNames || [] })) : undefined,
@@ -256,7 +324,8 @@ export default function TournamentDetail() {
           courtName: simAutoCourt ? (courtNameMap.get(slot.courtId) || slot.courtName) : '',
         }));
         // 보존된 진행 중/완료 경기의 기존 슬롯은 유지하고, 나머지는 새 스케줄로 교체
-        await setScheduleBulk(remappedSchedule, matches.filter(m => m.status !== 'pending').map(m => m.id));
+        // 다른 부의 일정 슬롯도 남긴다
+        await setScheduleBulk(remappedSchedule, allMatchList.filter(m => m.status !== 'pending' || !sc.inScope(m)).map(m => m.id));
       }
 
       // === 심판 배정 업데이트 (실제 match ID로, 타임아웃 포함) ===
@@ -295,7 +364,8 @@ export default function TournamentDetail() {
 
       setSimProgress(t('admin.tournamentDetail.simulation.updatingStatus'));
       // 모든 경기가 completed이면 대회 완료, 아니면 in_progress
-      const allCompleted = result.matches.every(m => m.status === 'completed');
+      // 부가 여럿이면 한 부를 끝내도 대회는 진행 중이다
+      const allCompleted = !sc.multi && result.matches.every(m => m.status === 'completed');
       if (!notifyTournamentWrite(await updateTournament({ status: allCompleted ? 'completed' : 'in_progress' }), t)) {
         setSimProgress(t('admin.tournamentDetail.simulation.statusNotSaved', { count: result.matches.length }));
         return;
@@ -409,6 +479,23 @@ export default function TournamentDetail() {
 
       <AdvancementConflictsPanel tournamentId={tournament.id} matches={matches} updateMatch={updateMatch} teams={teams} />
 
+      {sc.multi && (
+        <div className="card flex flex-wrap items-center gap-3">
+          <label htmlFor="admin-division-select" className="font-semibold">{t('admin.divisions.selectLabel')}</label>
+          <select
+            id="admin-division-select"
+            className="input"
+            value={sc.did}
+            onChange={e => setDivisionId(e.target.value)}
+            aria-describedby="admin-division-select-hint"
+          >
+            {divisions.map(d => <option key={d.id} value={d.id}>{d.name}</option>)}
+          </select>
+          <p id="admin-division-select-hint" className="text-sm text-gray-400">{t('admin.divisions.selectHint')}</p>
+          <p className="sr-only" role="status" aria-live="polite">{t('admin.divisions.selected', { name: sc.division?.name ?? '' })}</p>
+        </div>
+      )}
+
       <div className="flex gap-2 flex-wrap justify-center border-b border-gray-700 pb-2" role="tablist" aria-label={t('admin.tournamentDetail.tabListAriaLabel')} onKeyDown={e => { if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') { e.preventDefault(); const idx = TAB_KEYS.findIndex(tk => tk.key === activeTab); const next = e.key === 'ArrowRight' ? (idx + 1) % TAB_KEYS.length : (idx - 1 + TAB_KEYS.length) % TAB_KEYS.length; setActiveTab(TAB_KEYS[next].key); e.currentTarget.querySelector<HTMLElement>(`#tab-${TAB_KEYS[next].key}`)?.focus(); } }}>
         {TAB_KEYS.map(tab => (
           <button
@@ -427,31 +514,55 @@ export default function TournamentDetail() {
       </div>
 
       <div id={`tabpanel-${activeTab}`} role="tabpanel" aria-labelledby={`tab-${activeTab}`}>
+        {activeTab === 'divisions' && (
+          <div className="space-y-6">
+            <DivisionManager
+              tournament={tournament}
+              matches={matches}
+              tournamentPlayers={tournamentPlayers}
+              teams={teams}
+              updateTournament={updateTournament}
+              onSelect={setDivisionId}
+            />
+            {sc.multi && (
+              <DivisionEntries
+                key={sc.did}
+                tournament={tournament}
+                divisionId={sc.did}
+                tournamentPlayers={tournamentPlayers}
+                teams={teams}
+                updateTournament={updateTournament}
+              />
+            )}
+          </div>
+        )}
         {activeTab === 'players' && (
           <PlayersTab
-            tournament={tournament}
-            tournamentPlayers={tournamentPlayers}
+            key={sc.did}
+            tournament={view}
+            tournamentPlayers={s.players}
             globalPlayers={globalPlayers}
-            addTournamentPlayer={addTournamentPlayer}
-            deleteTournamentPlayer={deleteTournamentPlayer}
-            addPlayersFromGlobal={addPlayersFromGlobal}
-            updateTournament={updateTournament}
+            addTournamentPlayer={addTournamentPlayerScoped}
+            deleteTournamentPlayer={deleteTournamentPlayerScoped}
+            addPlayersFromGlobal={addPlayersFromGlobalScoped}
+            updateTournament={updateTournamentScoped}
             isTeamType={isTeamType}
-            teams={teams}
-            setTeamsBulk={setTeamsBulk}
+            teams={s.teams}
+            setTeamsBulk={setTeamsBulkScoped}
           />
         )}
         {activeTab === 'bracket' && (
           <BracketTab
-            tournament={tournament}
-            matches={matches}
-            tournamentPlayers={tournamentPlayers}
-            teams={teams}
-            setMatchesBulk={setMatchesBulk}
+            key={sc.did}
+            tournament={view}
+            matches={s.matches}
+            tournamentPlayers={s.players}
+            teams={s.teams}
+            setMatchesBulk={setMatchesBulkScoped}
             updateMatch={updateMatch}
-            addMatch={addMatch}
+            addMatch={addMatchScoped}
             deleteMatch={deleteMatch}
-            updateTournament={updateTournament}
+            updateTournament={updateTournamentScoped}
             referees={referees}
             courts={courts}
             isTeamType={isTeamType}
@@ -459,17 +570,19 @@ export default function TournamentDetail() {
         )}
         {activeTab === 'flow' && (
           <StageFlowTab
-            tournament={tournament}
-            matches={matches}
-            tournamentPlayers={tournamentPlayers}
-            teams={teams}
+            key={sc.did}
+            tournament={view}
+            matches={s.matches}
+            tournamentPlayers={s.players}
+            teams={s.teams}
             isTeamType={isTeamType}
-            setMatchesBulk={setMatchesBulk}
-            updateTournament={updateTournament}
+            setMatchesBulk={setMatchesBulkScoped}
+            updateTournament={updateTournamentScoped}
             updateMatchesBulk={updateMatchesBulk}
           />
         )}
         {activeTab === 'schedule' && (
+          // 일정·코트는 대회 전체가 함께 쓴다: 모든 부의 경기로 배정하고, 화면에서 부로 거를 수 있다
           <ScheduleTab
             tournament={tournament}
             matches={matches}
@@ -480,32 +593,45 @@ export default function TournamentDetail() {
             updateMatch={updateMatch}
             updateMatchesBulk={updateMatchesBulk}
             updateScheduleSlot={updateScheduleSlot}
-            participantCount={isTeamType ? teams.length : tournamentPlayers.length}
+            participantCount={isTeamType ? s.teams.length : s.players.length}
+            teams={teams}
+            divisionId={sc.multi ? sc.did : null}
           />
         )}
         {activeTab === 'status' && (
           <StatusTab
-            tournament={tournament}
-            matches={matches}
-            updateTournament={updateTournament}
+            key={sc.did}
+            tournament={view}
+            matches={s.matches}
+            updateTournament={updateTournamentScoped}
             updateMatch={updateMatch}
             isTeamType={isTeamType}
-            tournamentPlayers={tournamentPlayers}
-            teams={teams}
+            tournamentPlayers={s.players}
+            teams={s.teams}
           />
         )}
         {activeTab === 'ranking' && (
-          <RankingTab
-            tournament={tournament}
-            matches={matches}
-            isTeamType={isTeamType}
-          />
+          <div className="space-y-6">
+            <RankingTab
+              key={sc.did}
+              tournament={view}
+              matches={s.matches}
+              isTeamType={isTeamType}
+            />
+            {/* 혼성 부의 성별 보조 순위 (부 설정에서 켠 개인 부) */}
+            {sc.division?.subRankingByGender && !isTeamType && (
+              <DivisionSubRankings tournament={view} matches={s.matches} people={s.players} idPrefix={`admin-${sc.did}`} divisionName={sc.division.name} />
+            )}
+          </div>
         )}
         {activeTab === 'rules' && (
+          // 규칙 탭은 층(대회 전체 / 이 부)을 스스로 고르고 경로를 맞춘다
           <RulesTab
+            key={sc.did}
             tournament={tournament}
             matches={matches}
             updateTournament={updateTournament}
+            divisionId={sc.multi ? sc.did : null}
           />
         )}
       </div>

@@ -26,6 +26,8 @@ import {
   recordMatchResult, rescheduleMatch, resolveAdvancementConflict, setBracketSlot, setPlayerBirthYear, setSampleNames, setTopSeeds,
 } from "./handlers/admin-ops";
 import { CONFIRMABLE_TOOLS } from "./chatbot-confirm";
+import { DIVISION_REQUIRED_TOOLS, DIVISION_TOOLS } from "./chatbot-divisions";
+import { addDivisionTool, listDivisionsTool, removeDivisionTool, setDivisionEntriesTool, updateDivisionTool } from "./handlers/divisions";
 import { defineStageFlow, drawGroupsTool, generateNextStage, getStageFlow, overrideFlowSlot, setFinalPlace, setStageSeeds } from "./handlers/stage-flow";
 
 // ===== Tool Definitions for Claude =====
@@ -970,7 +972,7 @@ export const TOOL_DEFINITIONS: Tool[] = [
     description: "대회 선수로 랜덤 팀을 추첨한다(관리자 '랜덤 팀 생성', 성별 비율 규칙 반영, seed로 재현). 기존 팀은 바뀐다(있으면 확인 필요). teamSize 기본 = 대회 팀 규칙.",
     input_schema: {
       type: "object" as const,
-      properties: { tournamentId: { type: "string" }, teamSize: { type: "number" }, seed: { type: "string" } },
+      properties: { tournamentId: { type: "string" }, teamSize: { type: "number" }, seed: { type: "string" }, playerIds: { type: "array", items: { type: "string" }, description: "이 선수들로만 추첨 (선택, 없으면 대회 선수 전원)" } },
       required: ["tournamentId"],
     },
   },
@@ -980,6 +982,70 @@ export const TOOL_DEFINITIONS: Tool[] = [
     input_schema: {
       type: "object" as const,
       properties: { players: { type: "array", items: { type: "string" } }, referees: { type: "array", items: { type: "string" } } },
+    },
+  },
+  // --- 부(division, M1d) ---
+  {
+    name: "list_divisions",
+    description: "대회의 부(남자부·여자부·혼성 단체 등) 목록: ID, 이름, 개인/단체, 참가 자격, 참가자 수, 단계. 부가 없으면 빈 목록(기본 부 하나).",
+    input_schema: { type: "object" as const, properties: { tournamentId: { type: "string" } }, required: ["tournamentId"] },
+  },
+  {
+    name: "add_division",
+    description: "대회에 부를 추가한다(관리자 '부 관리'). 부마다 참가자·형식(단계 흐름)·규칙·순위가 따로이고 코트·심판·일정은 함께 쓴다. 부가 없는 기존 대회에 처음 추가하면 지금 설정·참가자는 '기본 부'(defaultDivisionName)로 옮겨진다. 추가 뒤 set_division_entries로 참가자, define_stage_flow(divisionId)로 형식, update_rules(divisionId)로 부 규칙을 정한다.",
+    input_schema: {
+      type: "object" as const,
+      properties: {
+        tournamentId: { type: "string" },
+        name: { type: "string", description: "부 이름 (예: 여자부, 시니어부, 혼성 단체)" },
+        kind: { type: "string", enum: ["individual", "team"], description: "개인전/단체전 (기본: 대회 종류)" },
+        eligibility: {
+          type: "object",
+          description: "참가 자격. gender: any(성별 제한 없음, 혼성 부 기본)|male|female, classes: 허용 등급(B1·B2·B3 등, 비우면 제한 없음), minAge/maxAge(0 = 제한 없음), note: 설명",
+          properties: { gender: { type: "string", enum: ["any", "male", "female"] }, classes: { type: "array", items: { type: "string" } }, minAge: { type: "number" }, maxAge: { type: "number" }, note: { type: "string" } },
+        },
+        genderSubRanking: { type: "boolean", description: "혼성 부 안 성별 보조 순위(여자 최고 순위 등) 표시" },
+        rules: { type: "object", description: "부 규칙 한 겹 (update_rules의 rules와 같은 모양). 대회 규칙 위에 덮인다." },
+        defaultDivisionName: { type: "string", description: "처음 부를 나눌 때 기존 설정이 옮겨질 부 이름 (기본 '기본 부')" },
+      },
+      required: ["tournamentId", "name"],
+    },
+  },
+  {
+    name: "update_division",
+    description: "부 이름·종류·참가 자격·성별 보조 순위를 바꾸거나 순서를 위/아래로 옮긴다(move: up|down). 경기가 있는 부는 개인/단체를 바꿀 수 없다.",
+    input_schema: {
+      type: "object" as const,
+      properties: {
+        tournamentId: { type: "string" },
+        divisionId: { type: "string", description: "부 ID 또는 이름" },
+        name: { type: "string" },
+        kind: { type: "string", enum: ["individual", "team"] },
+        eligibility: { type: "object", properties: { gender: { type: "string", enum: ["any", "male", "female"] }, classes: { type: "array", items: { type: "string" } }, minAge: { type: "number" }, maxAge: { type: "number" }, note: { type: "string" } } },
+        genderSubRanking: { type: "boolean" },
+        move: { type: "string", enum: ["up", "down"] },
+      },
+      required: ["tournamentId", "divisionId"],
+    },
+  },
+  {
+    name: "remove_division",
+    description: "부를 지운다. 경기가 있는 부와 마지막 부는 지울 수 없다(경기를 먼저 지운다). 선수 명부는 남는다. 확인 필요.",
+    input_schema: { type: "object" as const, properties: { tournamentId: { type: "string" }, divisionId: { type: "string", description: "부 ID 또는 이름" } }, required: ["tournamentId", "divisionId"] },
+  },
+  {
+    name: "set_division_entries",
+    description: "부 참가자 넣기·빼기 (개인 부는 대회 선수, 단체 부는 팀; ID 또는 이름). 한 선수가 여러 부에 나갈 수 있다(일정은 부를 넘어 휴식·겹침을 본다). 부 자격(성별·등급·나이)에 맞지 않으면 넣지 않고 경고(needsDecision)를 돌려준다: 사용자가 확인하면 allowIneligible:true로 다시 부른다.",
+    input_schema: {
+      type: "object" as const,
+      properties: {
+        tournamentId: { type: "string" },
+        divisionId: { type: "string", description: "부 ID 또는 이름" },
+        add: { type: "array", items: { type: "string" } },
+        remove: { type: "array", items: { type: "string" } },
+        allowIneligible: { type: "boolean" },
+      },
+      required: ["tournamentId", "divisionId"],
     },
   },
   {
@@ -996,6 +1062,22 @@ for (const t of TOOL_DEFINITIONS) {
   schema.properties = {
     ...(schema.properties ?? {}),
     confirmToken: { type: "string", description: "미리보기(needsConfirmation) 뒤 사용자가 적용하라고 했을 때만: 받은 토큰과 같은 인자로 다시 호출" },
+  };
+}
+
+// 부(division)가 있는 대회에서 부마다 따로인 도구에 divisionId 인자를 붙인다 (chatbot-divisions.ts가 정한다)
+for (const t of TOOL_DEFINITIONS) {
+  if (!DIVISION_TOOLS.includes(t.name)) continue;
+  const schema = t.input_schema as { properties?: Record<string, unknown> };
+  if (schema.properties?.divisionId) continue;
+  schema.properties = {
+    ...(schema.properties ?? {}),
+    divisionId: {
+      type: "string",
+      description: DIVISION_REQUIRED_TOOLS.includes(t.name)
+        ? "부 ID 또는 이름 (부가 여러 개인 대회에서 필요. 모르면 list_divisions)"
+        : "부 ID 또는 이름 (선택: 부가 여러 개인 대회에서 그 부만. 없으면 대회 전체)",
+    },
   };
 }
 
@@ -1026,10 +1108,10 @@ export async function executeTool(
         return await getTournament(input.tournamentId as string);
 
       case "list_players":
-        return await listPlayers(input.tournamentId as string | undefined);
+        return await listPlayers(input.tournamentId as string | undefined, input.divisionId as string | undefined);
 
       case "list_matches":
-        return await listMatches(input.tournamentId as string, input.status as string | undefined);
+        return await listMatches(input.tournamentId as string, input.status as string | undefined, input.divisionId as string | undefined);
 
       case "list_courts":
         return await listCourts();
@@ -1045,6 +1127,7 @@ export async function executeTool(
         const result = await getTournamentRankings(
           input.tournamentId as string,
           input.topN as number | undefined,
+          input.divisionId as string | undefined,
         );
         return JSON.stringify(result);
       }
@@ -1073,6 +1156,7 @@ export async function executeTool(
         return await addPlayersBulk(
           input.players as Array<{ name: string; club?: string; class?: string; gender?: string }>,
           input.tournamentId as string | undefined,
+          input.divisionId as string | undefined,
         );
 
       case "delete_player":
@@ -1171,6 +1255,7 @@ export async function executeTool(
           (input.memberIds as string[]) || [],
           (input.memberNames as string[]) || [],
           input.coachName as string | undefined,
+          input.divisionId as string | undefined,
         );
 
       case "update_team": {
@@ -1205,6 +1290,13 @@ export async function executeTool(
       case "draw_random_teams": return await drawRandomTeams(input);
       case "set_sample_names": return await setSampleNames(input);
       case "list_audit_log": return await listAuditLog(input);
+
+      // ===== 부 (M1d) =====
+      case "list_divisions": return await listDivisionsTool(input);
+      case "add_division": return await addDivisionTool(input);
+      case "update_division": return await updateDivisionTool(input);
+      case "remove_division": return await removeDivisionTool(input);
+      case "set_division_entries": return await setDivisionEntriesTool(input);
 
       // ===== 워크플로우 핸들러 =====
 

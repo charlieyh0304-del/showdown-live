@@ -8,6 +8,8 @@
  * 데이터는 Getter(path → 값)로 받는다: Firebase(chatbot-dispatch)와 테스트(메모리)가 같은 코드를 쓴다.
  */
 import { manualScheduleIssues, conflictApplyUpdate } from "./shared/rules/adminOps";
+import { teamMemberMap } from "./shared/rules/scheduling";
+import { divisionOfStageId, divisionView, findDivision } from "./shared/rules/divisions";
 import { dnpMatchUpdates } from "./shared/rules/dnp";
 import { isObject, toList } from "./shared/rules/competitionRules";
 import { isByeMatch } from "./shared/rules/walkover";
@@ -26,7 +28,7 @@ export const CONFIRMABLE_TOOLS: readonly string[] = [
   "set_final_place", "update_tournament", "update_rules", "define_stage_flow", "set_bracket_slot", "reschedule_match",
   "move_group_member", "draw_random_teams", "submit_lineup", "delete_tournament", "delete_match", "delete_player",
   "delete_team", "delete_court", "delete_referee", "reset_schedule", "generate_schedule", "shift_schedule",
-  "move_matches_to_court", "run_full_simulation",
+  "move_matches_to_court", "run_full_simulation", "remove_division",
 ];
 
 export interface Confirmation {
@@ -64,6 +66,13 @@ export async function confirmationFor(name: string, input: Data, get: Getter): P
   const cache = new Map<string, Promise<unknown>>();
   const g = (p: string) => { if (!cache.has(p)) cache.set(p, get(p)); return cache.get(p)!; };
   const tour = async () => (tid ? ((await g(`tournaments/${tid}`)) as Data | null) : null);
+  /** 부(M1d) 보기: divisionId(관문이 정함) 또는 단계의 부. 부가 없는 대회는 그대로. */
+  const scopedTour = async () => {
+    const t = await tour();
+    if (!t) return null;
+    const did = str(input.divisionId) || divisionOfStageId(t, input.stageId) || "";
+    return did ? divisionView(t, did) : t;
+  };
   const matches = async () => (tid ? asMap(await g(`matches/${tid}`)) : {});
   const mid = str(input.matchId);
 
@@ -122,7 +131,7 @@ export async function confirmationFor(name: string, input: Data, get: Getter): P
       const who = str(input.participantName) || str(input.participantId);
       if (typeof input.dnp === "boolean") {
         const ms = await matches();
-        const t = await tour();
+        const t = await scopedTour();
         const pid = str(input.participantId) || who;
         const n = dnpMatchUpdates(t, Object.entries(ms).map(([id, x]) => ({ ...x, id })), pid, input.dnp).length;
         return { preview: input.dnp ? `${who}을(를) 불참(DNP)으로 표시합니다. 최종 순위에서 빠지고 남은 경기 ${n}개가 대회 규칙대로 처리됩니다.` : `${who}의 불참 표시를 풉니다. 불참 처리로 바뀐 경기 ${n}개를 되돌립니다.` };
@@ -150,7 +159,7 @@ export async function confirmationFor(name: string, input: Data, get: Getter): P
       if (!t) return null;
       const s = started(t, await matches());
       if (!s.yes) return null;
-      const r = rulesLayerUpdate(t, input);
+      const r = rulesLayerUpdate((await scopedTour()) ?? t, input);
       if ("error" in r) return null;
       return { preview: `진행 중인 대회의 경기 규칙을 바꿉니다${input.stageId ? `(단계 ${str(input.stageId)})` : ""}: ${r.summary.join(", ")}. 끝난 경기 ${s.completed}개의 순위·진출이 새 규칙으로 다시 계산될 수 있습니다.` };
     }
@@ -170,7 +179,7 @@ export async function confirmationFor(name: string, input: Data, get: Getter): P
       if (!m) return null;
       const target = rescheduleTarget(m, input, asMap(await g("courts")));
       if ("error" in target) return null;
-      const issues = manualScheduleIssues(mid, { date: target.scheduledDate ?? "", time: target.scheduledTime ?? "", courtId: target.courtId }, Object.entries(ms).map(([id, x]) => ({ ...x, id })), await tour(), durationOf(input));
+      const issues = manualScheduleIssues(mid, { date: target.scheduledDate ?? "", time: target.scheduledTime ?? "", courtId: target.courtId }, Object.entries(ms).map(([id, x]) => ({ ...x, id })), await tour(), durationOf(input), teamMemberMap(asMap(await g(`teams/${tid}`))));
       if (issues.some(i => i.kind === "same_time")) return null; // 도구가 막는다
       if (issues.length === 0) return null;
       return { preview: `${matchLabel(m)}을(를) ${target.scheduledDate ?? ""} ${target.scheduledTime ?? ""} ${target.courtName ?? ""}(으)로 옮기면 경고가 있습니다: ${issues.map(scheduleIssueText).join(" ")} 그래도 옮길까요?` };
@@ -245,6 +254,12 @@ export async function confirmationFor(name: string, input: Data, get: Getter): P
       if (done === 0) return null;
       const left = Object.values(ms).filter(m => m.status !== "completed").length;
       return { preview: `이미 결과가 ${done}개 있는 대회입니다. 남은 경기 ${left}개를 임의 점수로 끝내고 다음 단계까지 진행합니다. 실제 대회라면 취소하세요.` };
+    }
+    case "remove_division": {
+      const t = await tour();
+      const d = t ? findDivision(t, input.divisionId) : null;
+      if (!d || d.implicit) return null;
+      return { preview: `부 '${d.name}'을(를) 지웁니다: 그 부의 형식(단계)·부 규칙·참가자 목록(${d.entries?.length ?? 0}명/팀)이 사라집니다. 선수 명부와 다른 부는 그대로입니다.` };
     }
     default:
       return null;

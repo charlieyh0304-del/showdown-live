@@ -13,6 +13,7 @@ import {
   type TeamLineup,
 } from '@shared/rules/teamComposition';
 import { findStage, type TournamentLike } from '@shared/rules/competitionRules';
+import { divisionNode } from '@shared/rules/divisions';
 
 export interface OrderState { ids: string[]; names: string[] }
 
@@ -51,6 +52,9 @@ export function hasExplicitTeamComposition(tournament: TournamentLike | null | u
   const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
   if (!tournament) return false;
   if (isObj(tournament.rules) && isObj(tournament.rules.teamComposition)) return true;
+  // 부 보기(M1d): 부 규칙 층에 정했는가
+  const node = divisionNode(tournament, tournament.activeDivisionId);
+  if (node && isObj(node.rules) && isObj(node.rules.teamComposition)) return true;
   const stage = findStage(tournament, stageId);
   return !!stage && isObj(stage.rules) && isObj(stage.rules.teamComposition);
 }

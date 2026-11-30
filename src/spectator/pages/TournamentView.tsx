@@ -6,7 +6,9 @@ import { useSlotLabel } from '@shared/hooks/useSlotLabel';
 import { useNotificationSettings } from '@shared/hooks/useNotificationSettings';
 import { useAudioFeedback } from '@shared/hooks/useAudioFeedback';
 import { resolveMatchScoring } from '@shared/rules/competitionRules';
-import { ALL_DIVISIONS, filterByDivision, getDivisions, hasDivisionChoice, loadDivisionChoice, resolveDivisionChoice, rulesScopeStageId, saveDivisionChoice } from '@shared/utils/divisions';
+import { divisionView, findDivision } from '@shared/rules/divisions';
+import DivisionSubRankings from '@shared/components/DivisionSubRankings';
+import { ALL_DIVISIONS, divisionSlices, filterByDivision, getDivisions, hasDivisionChoice, loadDivisionChoice, resolveDivisionChoice, rulesScopeStageId, saveDivisionChoice } from '@shared/utils/divisions';
 import type { Match } from '@shared/types';
 import BracketTab from '../components/tournament/BracketTab';
 import PlayersTab from '../components/tournament/PlayersTab';
@@ -50,7 +52,7 @@ export default function TournamentView() {
   const now = useNow();
   const slotLabel = useSlotLabel(allMatches);
 
-  // 부(division): 지금은 기본 부 하나(docs/05 부록 5). 둘 이상이면 고르는 창이 보인다.
+  // 부(division, M1d): 부가 둘 이상이면 고르는 창이 보인다. 부가 없는 기존 대회는 기본 부 하나(L1 동작 그대로).
   const divisions = useMemo(() => getDivisions(tournament, allMatches), [tournament, allMatches]);
   const [divisionChoice, setDivisionChoice] = useState<string>(() => (id ? loadDivisionChoice(id) : null) || ALL_DIVISIONS);
   const division = resolveDivisionChoice(divisionChoice, divisions);
@@ -119,7 +121,9 @@ export default function TournamentView() {
   }
 
   const venue = tournamentVenue(tournament);
-  const team = tournament.type === 'team' || tournament.type === 'randomTeamLeague';
+  // 부를 골랐으면 그 부의 종류(개인/단체)
+  const chosenTour = division !== ALL_DIVISIONS ? divisionView(tournament, division) : tournament;
+  const team = chosenTour.type === 'team' || chosenTour.type === 'randomTeamLeague';
   const headingProps = (title: string) => ({
     'data-route-focus': true,
     'data-route-title': t('spectator.tournament.pageTitle', { name: `${title} - ${tournament.name}` }),
@@ -142,8 +146,28 @@ export default function TournamentView() {
         <h2 id="section-title" {...headingProps(sectionLabel(s))}>{sectionLabel(s)}</h2>
         {s === 'live' && <LiveSection rows={rows} matches={matches} now={now} tournament={tournament} tournamentId={id} slotLabel={slotLabel} isFavorite={isFavorite} toggleFavorite={toggleFavorite} navigate={navigate} />}
         {s === 'schedule' && <ScheduleSection rows={rows} tournament={tournament} tournamentId={id} slotLabel={slotLabel} favoriteIds={favoriteIds} />}
-        {s === 'standings' && <StandingsSection matches={matches} tournament={tournament} isFavorite={isFavorite} onSelectPlayer={onSelectPlayer} rulesStageId={rulesScopeStageId(division, divisions)} />}
-        {s === 'bracket' && <BracketTab matches={matches} tournamentType={tournament.type} onSelectPlayer={onSelectPlayer} tournament={tournament} allMatches={allMatches} />}
+        {/* 순위표·대진은 부마다 따로 (부 보기: 그 부의 단계·규칙). '전체'면 부마다 제목을 달아 차례로 보인다. */}
+        {(s === 'standings' || s === 'bracket') && divisionSlices(tournament, allMatches, division, divisions).map(slice => {
+          const info = findDivision(tournament, slice.id);
+          const body = s === 'standings'
+            ? (
+              <>
+                <StandingsSection matches={slice.matches} tournament={slice.tournament} isFavorite={isFavorite} onSelectPlayer={onSelectPlayer} rulesStageId={slice.label ? undefined : rulesScopeStageId(division, divisions)} />
+                {info?.subRankingByGender && info.kind === 'individual' && (
+                  <DivisionSubRankings tournament={slice.tournament} matches={slice.matches} people={localPlayers as Array<{ id: string; gender?: string }>} idPrefix={`spectator-${slice.id}`} divisionName={slice.label || info.name} />
+                )}
+              </>
+            )
+            : <BracketTab matches={slice.matches} tournamentType={slice.tournament.type} onSelectPlayer={onSelectPlayer} tournament={slice.tournament} allMatches={allMatches} />;
+          if (!slice.label) return <div key={slice.id}>{body}</div>;
+          const headingId = `division-slice-${s}-${slice.id}`;
+          return (
+            <section key={slice.id} aria-labelledby={headingId} style={{ marginBottom: '1.5rem' }}>
+              <h3 id={headingId} style={{ fontSize: '1.25rem', fontWeight: 'bold', margin: '0.5rem 0', color: 'var(--color-primary)' }}>{slice.label}</h3>
+              {body}
+            </section>
+          );
+        })}
         {s === 'next' && <NextSection rows={rows} now={now} tournament={tournament} tournamentId={id} slotLabel={slotLabel} favoriteIds={favoriteIds} />}
         {s === 'players' && <PlayersTab matches={matches} isTeam={team} isFavorite={isFavorite} toggleFavorite={toggleFavorite} tournamentId={id} tournament={tournament} nameOf={nameOf} />}
         {s === 'referees' && <RefereesTab referees={referees} assignments={assignments} matches={allMatches} tournamentId={id} />}

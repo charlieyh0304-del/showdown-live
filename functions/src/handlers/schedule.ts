@@ -7,14 +7,22 @@ import {
   shiftTime as shiftTimePure,
 } from "../lib/schedule-time";
 import { allocateSchedule, type ScheduleCourt, type RawMatch } from "../lib/schedule-allocation";
+import { teamMemberMap } from "../shared/rules/scheduling";
+import { divisionScope } from "../lib/division-scope";
+import { divisionIdOfMatch, hasDivisionNodes } from "../shared/rules/divisions";
 
 export async function generateRoundRobin(input: Record<string, unknown>): Promise<string> {
   const tid = asString(input.tournamentId);
 
-  // 중복 생성 방지
+  // 부(M1d): 부가 있는 대회는 그 부의 참가자끼리, 경기에 divisionId를 적는다
+  const rawTour = ((await db.ref(`tournaments/${tid}`).once("value")).val() ?? {}) as Record<string, unknown>;
+  const scope = divisionScope(rawTour, input.divisionId);
+  const stamp = scope.multi ? { divisionId: scope.did } : {};
+
+  // 중복 생성 방지 (그 부의 경기만 본다)
   const existingMatchSnap = await db.ref(`matches/${tid}`).once("value");
   if (existingMatchSnap.exists()) {
-    const existingMatches = Object.values(existingMatchSnap.val() as Record<string, Record<string, unknown>>);
+    const existingMatches = scope.matchesOf(Object.values(existingMatchSnap.val() as Record<string, Record<string, unknown>>));
     const groupId = input.groupId as string | undefined;
     const groupMatches = groupId
       ? existingMatches.filter(m => m.groupId === groupId)
@@ -25,9 +33,8 @@ export async function generateRoundRobin(input: Record<string, unknown>): Promis
   }
 
   // 대회 타입 자동 감지
-  const rrTourSnap = await db.ref(`tournaments/${tid}/type`).once("value");
-  // 랜덤팀 리그도 팀전이다 (경기 type은 team)
-  const isTeamTour = rrTourSnap.val() === "team" || rrTourSnap.val() === "randomTeamLeague";
+  // 랜덤팀 리그도 팀전이다 (경기 type은 team). 부가 있으면 부 종류.
+  const isTeamTour = scope.tour.type === "team" || scope.tour.type === "randomTeamLeague";
 
   const now = Date.now();
   const matches: Record<string, unknown>[] = [];
@@ -37,7 +44,8 @@ export async function generateRoundRobin(input: Record<string, unknown>): Promis
     if (!teamIds || teamIds.length === 0) {
       const teamSnap = await db.ref(`teams/${tid}`).once("value");
       if (!teamSnap.exists()) return JSON.stringify({ error: "팀이 없습니다." });
-      teamIds = Object.keys(teamSnap.val());
+      teamIds = scope.entrantsOf(Object.keys(teamSnap.val()).map(id => ({ id }))).map(x => x.id);
+      if (teamIds.length === 0) return JSON.stringify({ error: "이 부에 팀이 없습니다." });
     }
 
     const teamSnap = await db.ref(`teams/${tid}`).once("value");
@@ -67,6 +75,7 @@ export async function generateRoundRobin(input: Record<string, unknown>): Promis
           winnerId: null,
           createdAt: now + matches.length,
           ...(input.groupId ? { groupId: input.groupId } : {}),
+          ...stamp,
         });
       }
     }
@@ -75,7 +84,8 @@ export async function generateRoundRobin(input: Record<string, unknown>): Promis
     if (!playerIds || playerIds.length === 0) {
       const snap = await db.ref(`tournamentPlayers/${tid}`).once("value");
       if (!snap.exists()) return JSON.stringify({ error: "선수가 없습니다." });
-      playerIds = Object.keys(snap.val());
+      playerIds = scope.entrantsOf(Object.keys(snap.val()).map(id => ({ id }))).map(x => x.id);
+      if (playerIds.length === 0) return JSON.stringify({ error: "이 부에 선수가 없습니다." });
     }
 
     const playerSnap = await db.ref(`tournamentPlayers/${tid}`).once("value");
@@ -103,6 +113,7 @@ export async function generateRoundRobin(input: Record<string, unknown>): Promis
           winnerId: null,
           createdAt: now + matches.length,
           ...(input.groupId ? { groupId: input.groupId } : {}),
+          ...stamp,
         });
       }
     }
@@ -224,12 +235,19 @@ export async function generateSchedule(input: Record<string, unknown>): Promise<
   if (stageFilter) {
     matchList = matchList.filter((m) => m.stageId === stageFilter);
   }
+  // 부(M1d): divisionId를 주면 그 부의 경기만 배정한다. 다른 부의 일정은 고정 점유로 보고 코트·선수 겹침을 피한다.
+  const divisionFilter = asString(input.divisionId);
+  if (divisionFilter && hasDivisionNodes(schedTourData)) {
+    matchList = matchList.filter((m) => divisionIdOfMatch(schedTourData, m as { divisionId?: unknown; stageId?: unknown }) === divisionFilter);
+  }
 
   if (matchList.length === 0) return JSON.stringify({ error: "배정할 경기가 없습니다." });
 
   const courts: ScheduleCourt[] = Object.entries(courtsSnap.val())
     .map(([id, v]) => ({ id, name: (v as { name: string }).name }));
 
+  const teamsSnap = await db.ref(`teams/${tid}`).once("value");
+  const members = teamMemberMap(teamsSnap.exists() ? teamsSnap.val() as Record<string, unknown> : {});
   const { slots, skippedCount } = allocateSchedule(matchList, courts, {
     dayStart,
     dayEnd,
@@ -239,7 +257,9 @@ export async function generateSchedule(input: Record<string, unknown>): Promise<
     matchDuration: interval,
     scheduleDates,
     effectiveStartDate,
-  }, schedTourData, { minRestOverride, allMatches: allMatchList });
+    // 부 하나만 배정하면 다른 부가 이미 쓰는 코트 시간을 피한다
+    respectFixedCourts: !!divisionFilter,
+  }, schedTourData, { minRestOverride, allMatches: allMatchList, members });
   const restLabel = minRestOverride !== null ? `${minRestOverride}분` : "대회 규칙(단계별)";
 
   const scheduleBulk: Record<string, unknown> = {};
@@ -251,16 +271,22 @@ export async function generateSchedule(input: Record<string, unknown>): Promise<
     scheduleBulk[`matches/${tid}/${mid}/courtName`] = slot.courtName;
   }
 
-  if (!onlyUnassigned) {
+  // 부만 배정할 때는 다른 부의 일정 슬롯을 남긴다 (이번에 다시 배정한 경기의 옛 슬롯만 지운다)
+  const keepOthers = onlyUnassigned || !!divisionFilter;
+  if (!keepOthers) {
     scheduleBulk[`schedule/${tid}`] = null;
   }
   await db.ref().update(scheduleBulk);
 
   const slotBulk: Record<string, unknown> = {};
-  if (onlyUnassigned) {
+  if (keepOthers) {
+    const reassigned = new Set(slots.map(s => asString(s.matchId)));
     const existingSnap = await db.ref(`schedule/${tid}`).once("value");
     if (existingSnap.exists()) {
-      existingSnap.forEach((child) => { slotBulk[`schedule/${tid}/${child.key}`] = child.val(); });
+      existingSnap.forEach((child) => {
+        const v = child.val() as Record<string, unknown>;
+        slotBulk[`schedule/${tid}/${child.key}`] = reassigned.has(asString(v?.matchId)) ? null : v;
+      });
     }
   }
   for (const slot of slots) {

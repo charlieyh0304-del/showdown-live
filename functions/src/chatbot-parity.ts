@@ -29,6 +29,17 @@ export const ADMIN_ACTIONS: AdminAction[] = [
   { id: "tournament.delete_confirm_pin", file: "pages/AdminHome.tsx", anchor: "handleConfirmWithPassword", label: "삭제 전 PIN 확인", tools: ["delete_tournament"] },
   { id: "tournament.simulate", file: "pages/TournamentDetail.tsx", anchor: "handleSimulate", label: "시뮬레이션", tools: ["run_full_simulation"] },
 
+  // 부(division, M1d)
+  { id: "divisions.add", file: `${TD}DivisionManager.tsx`, anchor: "handleAddDivision", label: "부 추가(기존 대회는 기본 부로 지연 변환)", tools: ["add_division"] },
+  { id: "divisions.edit", file: `${TD}DivisionManager.tsx`, anchor: "handleSaveDivision", label: "부 이름·종류·자격·성별 보조 순위 수정", tools: ["update_division"] },
+  { id: "divisions.move", file: `${TD}DivisionManager.tsx`, anchor: "handleMoveDivision", label: "부 순서 위/아래", tools: ["update_division"] },
+  { id: "divisions.remove", file: `${TD}DivisionManager.tsx`, anchor: "handleRemoveDivision", label: "부 삭제(경기가 있으면 거절)", tools: ["remove_division"] },
+  { id: "divisions.entries", file: `${TD}DivisionEntries.tsx`, anchor: "handleSaveEntries", label: "부 참가자 넣기·빼기(자격 경고 후 확인)", tools: ["set_division_entries"] },
+  { id: "divisions.select", file: "pages/TournamentDetail.tsx", anchor: "admin-division-select", label: "부 고르기(탭마다 그 부만)", tools: ["list_divisions"] },
+  { id: "divisions.wizard", file: "components/tournament-create/WizardDivisions.tsx", anchor: "ADD_DIVISION", label: "마법사에서 부 나누기", tools: ["create_individual_tournament", "add_division"] },
+  { id: "divisions.rules_layer", file: `${TD}RulesTab.tsx`, anchor: "rules-tab-layer", label: "규칙 층(대회 전체 / 이 부) 고르기", tools: ["update_rules"] },
+  { id: "divisions.schedule_range", file: `${TD}ScheduleTab.tsx`, anchor: "schedule-division-range", label: "일정 범위(모든 부 / 이 부만)", tools: ["generate_schedule"] },
+
   // 선수·팀 탭
   { id: "players.bulk_add", file: `${TD}PlayersTab.tsx`, anchor: "handleBulkAdd", label: "선수 여러 명 추가", tools: ["add_players_bulk"] },
   { id: "players.import_global", file: `${TD}PlayersTab.tsx`, anchor: "handleImportGlobal", label: "전체 선수에서 가져오기", tools: ["import_global_players"] },

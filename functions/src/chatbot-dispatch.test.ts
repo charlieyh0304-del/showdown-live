@@ -117,6 +117,48 @@ describe("dispatchTool", () => {
   });
 });
 
+describe("dispatchTool division gate (M1d)", () => {
+  const tie = { tournamentId: "t", scope: "gA", ids: ["a", "b"], order: ["b", "a"] };
+  beforeEach(() => {
+    ((tree.tournaments as Data).t as Data).divisions = {
+      default: { name: "남자부", order: 0, entries: { a: true, b: true } },
+      dw: { name: "여자부", order: 1, entries: { c: true } },
+    };
+  });
+
+  it("a division-required write with no divisionId asks which division: nothing runs, no token", async () => {
+    const r = await dispatchTool("decide_tie", tie, { uid: "admin1" }, deps());
+    const body = JSON.parse(r.result);
+    expect(body.code).toBe("division_required");
+    expect(r.pending).toBeUndefined();
+    expect(calls).toEqual([]);
+    expect(confirms.size).toBe(0);
+    expect(audits).toEqual([]);
+  });
+
+  it("a division name resolves to its id for the preview, the token and the execution", async () => {
+    const first = await dispatchTool("decide_tie", { ...tie, divisionId: "여자부" }, { uid: "admin1" }, deps());
+    const body = JSON.parse(first.result);
+    expect(body.needsConfirmation).toBe(true);
+    expect(calls).toEqual([]);
+    expect([...confirms.values()][0].input).toMatchObject({ divisionId: "dw" });
+    // 같은 이름으로 다시 보내도 정한 인자(ID)로 해시가 맞는다
+    const second = await dispatchTool("decide_tie", { ...tie, divisionId: "여자부", confirmToken: body.confirmToken }, { uid: "admin1" }, deps());
+    expect(JSON.parse(second.result).success).toBe(true);
+    expect(calls).toEqual([{ name: "decide_tie", input: { ...tie, divisionId: "dw" } }]);
+    // ID로 보내도 같은 호출이다
+    const third = await dispatchTool("decide_tie", { ...tie, divisionId: "dw" }, { uid: "admin1" }, deps());
+    const again = await dispatchTool("decide_tie", { ...tie, divisionId: "여자부", confirmToken: JSON.parse(third.result).confirmToken }, { uid: "admin1" }, deps());
+    expect(JSON.parse(again.result).success).toBe(true);
+  });
+
+  it("an unknown division is refused before anything runs", async () => {
+    const r = await dispatchTool("decide_tie", { ...tie, divisionId: "시니어부" }, { uid: "admin1" }, deps());
+    expect(JSON.parse(r.result).code).toBe("division_not_found");
+    expect(calls).toEqual([]);
+  });
+});
+
 describe("confirmationFor policy", () => {
   const get = (p: string) => deps().get(p);
 
@@ -177,7 +219,13 @@ describe("confirmationFor policy: every confirmable tool (table)", () => {
     for (const k of path.split("/")) cur = cur && typeof cur === "object" ? (cur as Data)[k] : undefined;
     return cur ?? null;
   };
-  type Row = { tool: string; needs: Data; contains?: string; none?: Data; noneTree?: () => Data };
+  type Row = { tool: string; needs: Data; contains?: string; none?: Data; noneTree?: () => Data; tree?: () => Data };
+  // 부(M1d)가 둘인 대회
+  const divided = (): Data => {
+    const d = full();
+    ((d.tournaments as Data).t as Data).divisions = { default: { name: "남자부", order: 0, entries: { a: true, b: true } }, dw: { name: "여자부", order: 1, entries: { c: true } } };
+    return d;
+  };
   const rows: Row[] = [
     { tool: "record_match_result", needs: correction, contains: "결과 정정", none: { ...correction, reason: "" } },
     { tool: "record_match_outcome", needs: { tournamentId: "t", matchId: "f1", kind: "forfeit", reason: "불참", winnerName: "A" }, contains: "부전승", none: { tournamentId: "t", matchId: "nope", kind: "forfeit", reason: "x" } },
@@ -204,6 +252,7 @@ describe("confirmationFor policy: every confirmable tool (table)", () => {
     { tool: "shift_schedule", needs: { tournamentId: "t", shiftMinutes: 30 }, contains: "30분 뒤로" },
     { tool: "move_matches_to_court", needs: { tournamentId: "t", fromCourtId: "c1", toCourtId: "c2", toCourtName: "2코트" }, contains: "경기 2개" },
     { tool: "run_full_simulation", needs: { tournamentId: "t" }, contains: "이미 결과가 1개", noneTree: fresh, none: { tournamentId: "t" } },
+    { tool: "remove_division", needs: { tournamentId: "t", divisionId: "dw" }, tree: divided, contains: "여자부", noneTree: full, none: { tournamentId: "t", divisionId: "default" } },
   ];
 
   it("covers every CONFIRMABLE_TOOLS entry", () => {
@@ -211,7 +260,7 @@ describe("confirmationFor policy: every confirmable tool (table)", () => {
   });
 
   it.each(rows.map(r => [r.tool, r] as const))("%s: previews when it changes outcomes, null otherwise", async (_t, r) => {
-    const c = await confirmationFor(r.tool, r.needs, getter(full()));
+    const c = await confirmationFor(r.tool, r.needs, getter((r.tree ?? full)()));
     expect(c, `${r.tool} must need confirmation`).not.toBeNull();
     if (r.contains) expect(c!.preview).toContain(r.contains);
     if (r.none) expect(await confirmationFor(r.tool, r.none, getter((r.noneTree ?? full)()))).toBeNull();

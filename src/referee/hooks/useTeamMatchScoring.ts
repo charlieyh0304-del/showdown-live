@@ -39,6 +39,7 @@ import {
   type LineupSide,
 } from '@shared/rules/teamComposition';
 import { retirementMatchFlags } from '@shared/rules/walkover';
+import { divisionIdOfMatch, divisionView, hasDivisionNodes } from '@shared/rules/divisions';
 import { declaredSubstitutes, hasExplicitTeamComposition, revealPatch, softenDefaultRuleIssues, startingOrder, type OrderState } from './lineupModel';
 import {
   eligibleSubstitutes,
@@ -75,9 +76,11 @@ export function useTeamMatchScoring(
     [match, tournament],
   );
   // 단체전 운영 규칙 (M0h): 명단·혼성·교체. 스테이지 규칙까지 반영한다.
-  const compRules = useMemo(() => resolveCompetitionRules(tournament, match?.stageId).teamComposition, [tournament, match?.stageId]);
+  // 부(M1d): 경기의 부 보기로 읽는다 → 단계가 없는 부 경기도 부 규칙 층(명단·혼성·기권)을 따른다
+  const ruleTour = useMemo(() => (tournament && match && hasDivisionNodes(tournament) ? divisionView(tournament, divisionIdOfMatch(tournament, match)) : tournament), [tournament, match]);
+  const compRules = useMemo(() => resolveCompetitionRules(ruleTour, match?.stageId).teamComposition, [ruleTour, match?.stageId]);
   // 단체전 규칙을 직접 정하지 않은 대회(옛 대회 등)는 구성 오류를 경고로 낮춘다 (lineupModel.softenDefaultRuleIssues)
-  const compRulesExplicit = useMemo(() => hasExplicitTeamComposition(tournament, match?.stageId), [tournament, match?.stageId]);
+  const compRulesExplicit = useMemo(() => hasExplicitTeamComposition(ruleTour, match?.stageId), [ruleTour, match?.stageId]);
   const { teams } = useTeams(tournamentId ?? null);
   const { players: tournamentPlayers } = useTournamentLocalPlayers(tournamentId ?? null);
   // 비공개 출전 명단: 동전 던지기 전에만 읽는다 (공개 뒤에는 경기의 사본이 기준)
@@ -1139,7 +1142,7 @@ export function useTeamMatchScoring(
     const retiringId = injuredTeam === 1 ? (match.team1Id ?? 'team1') : (match.team2Id ?? 'team2');
     const reason = t('referee.substitution.retireReason');
     const sets = retirementSetsFor({ ...match, type: 'team' }, tournament, injuredTeam, winnerId, retiringId);
-    const flags = retirementMatchFlags(resolveCompetitionRules(tournament, match.stageId), reason);
+    const flags = retirementMatchFlags(resolveCompetitionRules(ruleTour, match.stageId), reason);
     const cs = match.sets?.[match.currentSet ?? 0];
     const score = { player1: cs?.player1Score ?? 0, player2: cs?.player2Score ?? 0 };
     const entry = createScoreHistoryEntry({
@@ -1170,7 +1173,7 @@ export function useTeamMatchScoring(
     closeSubstitution();
     longWhistle();
     if (tournamentId) autoBackupToLocal(tournamentId);
-  }, [match, tournament, updateMatch, notifyUpdateFailed, closeSubstitution, longWhistle, tournamentId, t]);
+  }, [match, tournament, ruleTour, updateMatch, notifyUpdateFailed, closeSubstitution, longWhistle, tournamentId, t]);
 
   useEffect(() => {
     if (match?.status !== 'in_progress') return;

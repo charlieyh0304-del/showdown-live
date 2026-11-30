@@ -18,6 +18,9 @@ import { makeSeed } from "../shared/rules/rng";
 import { walkoverSetsForTournament } from "../lib/advancement";
 import { matchLabel, setsText, winnerName } from "../lib/admin-preview";
 import { durationOf, planMatchOutcome, planMatchResult, rescheduleTarget, scheduleIssueText } from "../lib/admin-plan";
+import { divisionScope } from "../lib/division-scope";
+import { planSetEntries } from "../shared/rules/divisions";
+import { teamMemberMap } from "../shared/rules/scheduling";
 
 export { durationOf, planMatchOutcome, planMatchResult, rescheduleTarget, scheduleIssueText };
 
@@ -137,18 +140,24 @@ export async function decideTie(input: Data): Promise<string> {
   const scope = str(input.scope);
   const ids = toList<unknown>(input.ids).map(str).filter(Boolean);
   if (!scope || ids.length < 2) return fail("scope와 동률인 참가자 ids(2명 이상)가 필요합니다.", "invalid_input");
+  // 부(M1d): 동률 결정은 그 부의 규칙 층에 둔다 (같은 범위 이름이 부마다 따로)
+  const ds = divisionScope(tour, input.divisionId);
   if (input.clear === true) {
-    await db.ref(`tournaments/${tid}/rules/tiebreakDecisions/${tiebreakDecisionKey(scope, ids)}`).remove();
+    const key = tiebreakDecisionKey(scope, ids);
+    // 부가 있으면 부 층의 결정과 함께, 대회 층에 남은 같은 결정(변환 전 기록)도 지운다 (대회 층은 모든 부에 적용된다)
+    const clear: Data = { [ds.rel(`rules/tiebreakDecisions/${key}`)]: null };
+    if (ds.multi) clear[`rules/tiebreakDecisions/${key}`] = null;
+    await db.ref(`tournaments/${tid}`).update(clear);
     return JSON.stringify({ success: true, message: "동률 결정을 지웠습니다. 순위는 동률 규칙으로 다시 계산됩니다." });
   }
-  const people = await participantsOf(tid);
+  const people = ds.entrantsOf(await participantsOf(tid));
   const order = toList<unknown>(input.order).map(v => {
     const s = str(v);
     return ids.includes(s) ? s : people.find(p => p.name === s && ids.includes(p.id))?.id ?? s;
   });
   const rec = tieDecisionRecord({ ids, scope }, order, Date.now(), "chatbot", str(input.note) || null);
   if ("error" in rec) return fail(rec.error, rec.code);
-  await db.ref(`tournaments/${tid}/rules/tiebreakDecisions/${rec.key}`).set(rec.value);
+  await db.ref(`tournaments/${tid}/${ds.rel(`rules/tiebreakDecisions/${rec.key}`)}`).set(rec.value);
   const nameOf = (id: string) => people.find(p => p.id === id)?.name || id;
   return JSON.stringify({ success: true, message: `동률 순서를 정했습니다: ${order.map((id, i) => `${i + 1}. ${nameOf(id)}`).join(", ")}` });
 }
@@ -184,13 +193,14 @@ export async function setBracketSlot(input: Data): Promise<string> {
 /** 예선 조 편성에서 참가자 한 명을 다른 조로 옮긴다 (관리자 조 편집 = move_group_member) */
 export async function moveGroupMemberTool(input: Data): Promise<string> {
   const tid = str(input.tournamentId);
-  const tour = await val(`tournaments/${tid}`);
-  if (!tour) return fail("대회를 찾을 수 없습니다.", "not_found");
-  const stages = toList<Data>(tour.stages);
+  const raw = await val(`tournaments/${tid}`);
+  if (!raw) return fail("대회를 찾을 수 없습니다.", "not_found");
+  const ds = divisionScope(raw, input.divisionId);
+  const stages = toList<Data>(ds.tour.stages);
   const idx = stages.findIndex(s => s?.type === "qualifying");
   if (idx < 0) return fail("예선(조 편성) 단계가 없습니다.", "no_qualifying");
   const groups = toList<Data>(stages[idx].groups).map(g => ({ ...g, id: str(g.id), name: str(g.name), playerIds: toList<string>(g.playerIds), teamIds: toList<string>(g.teamIds) }));
-  const who = findWho(await participantsOf(tid), input.participantId, input.participantName);
+  const who = findWho(ds.entrantsOf(await participantsOf(tid)), input.participantId, input.participantName);
   if ("error" in who) return JSON.stringify(who);
   const to = groups.find(g => g.id === str(input.toGroupId) || str(g.name) === str(input.toGroupName));
   if (!to) return fail("옮길 조(toGroupId 또는 toGroupName)를 찾을 수 없습니다.", "group_not_found", { groups: groups.map(g => ({ id: g.id, name: g.name })) });
@@ -204,7 +214,7 @@ export async function moveGroupMemberTool(input: Data): Promise<string> {
     if (g.teamIds.length === 0) delete out.teamIds;
     return out;
   });
-  await db.ref(`tournaments/${tid}/stages/${idx}/groups`).set(clean);
+  await db.ref(`tournaments/${tid}/${ds.rel(`stages/${idx}/groups`)}`).set(clean);
   await db.ref(`tournaments/${tid}/updatedAt`).set(Date.now());
   const matches = Object.values((await val<Record<string, Data>>(`matches/${tid}`)) ?? {});
   const affected = matches.filter(mm => [mm.player1Id, mm.player2Id, mm.team1Id, mm.team2Id].includes(who.id) && mm.groupId).length;
@@ -220,12 +230,13 @@ export async function moveGroupMemberTool(input: Data): Promise<string> {
 export async function rescheduleMatch(input: Data): Promise<string> {
   const tid = str(input.tournamentId);
   const mid = str(input.matchId);
-  const [m, tour, all, courts] = await Promise.all([val(`matches/${tid}/${mid}`), val(`tournaments/${tid}`), val<Record<string, Data>>(`matches/${tid}`), val<Record<string, Data>>("courts")]);
+  const [m, tour, all, courts, teams] = await Promise.all([val(`matches/${tid}/${mid}`), val(`tournaments/${tid}`), val<Record<string, Data>>(`matches/${tid}`), val<Record<string, Data>>("courts"), val<Record<string, Data>>(`teams/${tid}`)]);
   if (!m) return fail("경기를 찾을 수 없습니다.", "not_found");
   const target = rescheduleTarget(m, input, courts ?? {});
   if ("error" in target) return fail(target.error, target.code);
   const list = Object.entries(all ?? {}).map(([id, x]) => ({ ...x, id }));
-  const issues = manualScheduleIssues(mid, { date: target.scheduledDate ?? "", time: target.scheduledTime ?? "", courtId: target.courtId }, list, tour, durationOf(input));
+  // 부(M1d): 모든 부의 경기와 비교하고, 팀 명단으로 개인 부·단체 부에 함께 나가는 선수를 한 사람으로 본다
+  const issues = manualScheduleIssues(mid, { date: target.scheduledDate ?? "", time: target.scheduledTime ?? "", courtId: target.courtId }, list, tour, durationOf(input), teamMemberMap(teams ?? {}));
   const same = issues.find(i => i.kind === "same_time");
   if (same) return fail(`${same.participantId}: ${target.scheduledDate} ${target.scheduledTime}에 다른 경기(${same.label})가 있어 옮길 수 없습니다.`, "same_time");
   const data = manualScheduleWrite(target);
@@ -247,11 +258,12 @@ export async function setTopSeeds(input: Data): Promise<string> {
   const tid = str(input.tournamentId);
   const tour = await val(`tournaments/${tid}`);
   if (!tour) return fail("대회를 찾을 수 없습니다.", "not_found");
+  const ds = divisionScope(tour, input.divisionId);
   if (input.clear === true) {
-    await db.ref(`tournaments/${tid}`).update({ seeds: null, updatedAt: Date.now() });
+    await db.ref(`tournaments/${tid}`).update(ds.update({ seeds: null, updatedAt: Date.now() }));
     return JSON.stringify({ success: true, message: "탑시드를 모두 지웠습니다." });
   }
-  const people = await participantsOf(tid);
+  const people = ds.entrantsOf(await participantsOf(tid));
   const raw = toList<unknown>(input.seeds);
   if (raw.length === 0) return fail("seeds가 필요합니다 ([{participantId 또는 name, position?}]).", "invalid_input");
   const seeds: Data[] = [];
@@ -264,7 +276,7 @@ export async function setTopSeeds(input: Data): Promise<string> {
     seeds.push({ position, name: who.name, ...(who.kind === "team" ? { teamId: who.id } : { playerId: who.id }) });
   }
   seeds.sort((a, b) => (a.position as number) - (b.position as number));
-  await db.ref(`tournaments/${tid}`).update({ seeds, updatedAt: Date.now() });
+  await db.ref(`tournaments/${tid}`).update(ds.update({ seeds, updatedAt: Date.now() }));
   return JSON.stringify({ success: true, message: `탑시드: ${seeds.map(s => `${s.position}번 ${s.name}`).join(", ")}` });
 }
 
@@ -282,7 +294,9 @@ export async function setPlayerBirthYear(input: Data): Promise<string> {
 /** 전체 선수 명단에서 대회로 불러오기 (관리자 '전체 선수에서 가져오기' = import_global_players) */
 export async function importGlobalPlayers(input: Data): Promise<string> {
   const tid = str(input.tournamentId);
-  if (!(await val(`tournaments/${tid}`))) return fail("대회를 찾을 수 없습니다.", "not_found");
+  const tour = await val(`tournaments/${tid}`);
+  if (!tour) return fail("대회를 찾을 수 없습니다.", "not_found");
+  const ds = divisionScope(tour, input.divisionId);
   const global = (await val<Record<string, Data>>("players")) ?? {};
   const ids = new Set(toList<unknown>(input.playerIds).map(str).filter(Boolean));
   const names = new Set(toList<unknown>(input.names).map(str).filter(Boolean));
@@ -291,8 +305,13 @@ export async function importGlobalPlayers(input: Data): Promise<string> {
   const bulk: Data = {};
   const now = Date.now();
   for (const [, p] of pick) {
-    const key = db.ref(`tournamentPlayers/${tid}`).push().key;
-    bulk[`tournamentPlayers/${tid}/${key}`] = { name: str(p.name), club: str(p.club), class: str(p.class), createdAt: now };
+    const key = db.ref(`tournamentPlayers/${tid}`).push().key!;
+    bulk[`tournamentPlayers/${tid}/${key}`] = { name: str(p.name), club: str(p.club), class: str(p.class), ...(str(p.gender) ? { gender: str(p.gender) } : {}), createdAt: now };
+    // 부가 있는 대회: 고른 부의 참가자로도 넣는다
+    if (ds.multi) {
+      const plan = planSetEntries(ds.raw, ds.did, [key]);
+      if (plan.ok) for (const [k, v] of Object.entries(plan.updates)) bulk[`tournaments/${tid}/${k}`] = v;
+    }
   }
   await db.ref().update(bulk);
   return JSON.stringify({ success: true, count: pick.length, message: `${pick.map(([, p]) => str(p.name)).join(", ")} ${pick.length}명을 대회에 불러왔습니다.` });
@@ -303,7 +322,25 @@ export async function drawRandomTeams(input: Data): Promise<string> {
   const tid = str(input.tournamentId);
   const tour = await val(`tournaments/${tid}`);
   if (!tour) return fail("대회를 찾을 수 없습니다.", "not_found");
-  const players = Object.entries((await val<Record<string, Data>>(`tournamentPlayers/${tid}`)) ?? {}).map(([id, p]) => ({ id, name: str(p.name) || id, gender: str(p.gender) }));
+  const ds = divisionScope(tour, input.divisionId);
+  const [allPlayers, allTeams] = await Promise.all([
+    val<Record<string, Data>>(`tournamentPlayers/${tid}`).then(v => v ?? {}),
+    val<Record<string, Data>>(`teams/${tid}`).then(v => v ?? {}),
+  ]);
+  // playerIds를 주면 그 선수들로만. 부가 있는 대회에서 playerIds가 없으면 관리자 화면처럼 그 부의 선수만
+  // (부 참가자로 적힌 선수 + 그 부 팀의 명단 선수 = divisionPlayers)
+  const only = new Set(toList<unknown>(input.playerIds).map(str).filter(Boolean));
+  if (only.size === 0 && ds.multi) {
+    for (const p of ds.entrantsOf(Object.keys(allPlayers).map(id => ({ id })))) only.add(p.id);
+    for (const tm of ds.entrantsOf(Object.entries(allTeams).map(([id, tm]): Data & { id: string } => ({ ...tm, id })))) {
+      for (const id of toList<unknown>(tm.memberIds).map(str)) if (id) only.add(id);
+      for (const r of toList<Data>(tm.roster)) if (str(r?.playerId)) only.add(str(r.playerId));
+    }
+    if (only.size === 0) return fail("이 부에 추첨할 선수가 없습니다. 먼저 add_players_bulk(divisionId)로 부에 선수를 넣으세요.", "not_enough");
+  }
+  const players = Object.entries(allPlayers)
+    .filter(([id]) => only.size === 0 || only.has(id))
+    .map(([id, p]) => ({ id, name: str(p.name) || id, gender: str(p.gender) }));
   if (players.length < 3) return fail("선수가 3명 이상이어야 팀을 만들 수 있습니다.", "not_enough");
   const rules = isObject(tour.teamRules) ? tour.teamRules : {};
   const teamSize = Number.isInteger(input.teamSize) && (input.teamSize as number) >= 2 ? input.teamSize as number : Number(rules.teamSize) || 3;
@@ -319,12 +356,23 @@ export async function drawRandomTeams(input: Data): Promise<string> {
   const byId = new Map(players.map(p => [p.id, p]));
   const teams: Record<string, Data> = {};
   draw.teams.forEach((ids, i) => {
-    const id = `team_${i + 1}`;
+    // 부가 있는 대회: 다른 부의 팀과 ID가 겹치지 않게 부 ID를 붙인다
+    const id = ds.multi ? `${ds.did}_team_${i + 1}` : `team_${i + 1}`;
     teams[id] = { id, name: `${i + 1}팀`, memberIds: ids, memberNames: ids.map(x => byId.get(x)?.name || x) };
   });
-  await db.ref(`teams/${tid}`).set(teams);
+  if (ds.multi) {
+    // 이 부의 팀만 바꾼다 (다른 부의 팀은 그대로)
+    const old = ds.entrantsOf(Object.keys(allTeams).map(id => ({ id })));
+    const bulk: Data = {};
+    for (const o of old) if (!teams[o.id]) { bulk[`teams/${tid}/${o.id}`] = null; bulk[`tournaments/${tid}/divisions/${ds.did}/entries/${o.id}`] = null; }
+    for (const [id, tm] of Object.entries(teams)) { bulk[`teams/${tid}/${id}`] = tm; bulk[`tournaments/${tid}/divisions/${ds.did}/entries/${id}`] = true; }
+    await db.ref().update(bulk);
+  } else {
+    await db.ref(`teams/${tid}`).set(teams);
+  }
+  // 추첨 기록은 부마다 (부 범위 필드: divisions/{did}/randomTeamDraw)
   await db.ref(`tournaments/${tid}`).update({
-    randomTeamDraw: { seed, drawnAt: Date.now(), teamSize, playerIds: players.map(p => p.id), teams: Object.values(teams).map(tm => ({ id: tm.id, memberIds: tm.memberIds })), ...(draw.unassigned.length ? { unassignedIds: draw.unassigned } : {}) },
+    [ds.rel("randomTeamDraw")]: { seed, drawnAt: Date.now(), teamSize, playerIds: players.map(p => p.id), teams: Object.values(teams).map(tm => ({ id: tm.id, memberIds: tm.memberIds })), ...(draw.unassigned.length ? { unassignedIds: draw.unassigned } : {}) },
     updatedAt: Date.now(),
   });
   return JSON.stringify({

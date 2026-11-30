@@ -9,13 +9,17 @@ import WizardStep5Preview from '../components/tournament-create/WizardStep5Previ
 import WizardStepRules from '../components/tournament-create/WizardStepRules';
 import Step1BasicInfo from '../components/tournament-create/Step1BasicInfo';
 import Step2Participants from '../components/tournament-create/Step2Participants';
+import WizardDivisions from '../components/tournament-create/WizardDivisions';
 import {
   WIZARD_STAGE_KEYS,
   WIZARD_STEP,
   WIZARD_TOTAL_STEPS,
   buildTournamentFromWizard,
   createDefaultState,
+  wizardDivisionFieldId,
+  wizardDivisionIssues,
   wizardReducer,
+  withWizardDivisions,
   type Action,
 } from '../components/tournament-create/wizardModel';
 import { TOURNAMENT_SCOPE, validateDraft, type RuleIssue } from '../components/rules/rulesEditorModel';
@@ -59,6 +63,12 @@ export default function TournamentCreate() {
     if (step === WIZARD_STEP.basicInfo) {
       if (!state.name.trim()) {
         errors.name = t('admin.tournamentCreate.basicInfo.tournamentNameRequired');
+      }
+    }
+    if (step === WIZARD_STEP.participants) {
+      // 부(M1d): 부를 나눴으면 이름이 있고 서로 달라야 한다
+      for (const issue of wizardDivisionIssues(state.divisions)) {
+        errors[wizardDivisionFieldId(issue.index)] = t(`admin.divisions.errors.${issue.code}`, { name: state.divisions[issue.index]?.name ?? '' });
       }
     }
     return errors;
@@ -108,7 +118,9 @@ export default function TournamentCreate() {
     setSaving(true);
     setError('');
     try {
-      const id = await addTournament(buildTournamentFromWizard(state));
+      // 부(M1d): 부를 나눴으면 부마다 같은 형식으로 시작한다 (부가 없으면 문서 그대로)
+      const now = Date.now();
+      const id = await addTournament(withWizardDivisions(buildTournamentFromWizard(state, { now }), state.divisions, now));
       if (id) navigate(`/admin/tournament/${id}`);
     } catch (err) {
       console.error('대회 생성 오류:', err);
@@ -141,7 +153,10 @@ export default function TournamentCreate() {
 
       {/* Step 2: 참가자 설정 */}
       {state.step === WIZARD_STEP.participants && (
-        <Step2Participants state={state} dispatch={dispatch} />
+        <>
+          <Step2Participants state={state} dispatch={dispatch} />
+          <WizardDivisions divisions={state.divisions} dispatch={dispatch} fieldErrors={fieldErrors} />
+        </>
       )}
 
       {/* Step 3: 대회 형식 */}
@@ -164,7 +179,20 @@ export default function TournamentCreate() {
 
       {/* Step 5: 미리보기 (저장될 문서에서 읽는다) */}
       {state.step === WIZARD_STEP.preview && (
-        <WizardStep5Preview state={state} doc={savedPreview} dispatch={dispatch} onSubmit={handleSubmit} saving={saving} />
+        <>
+          <WizardStep5Preview state={state} doc={savedPreview} dispatch={dispatch} onSubmit={handleSubmit} saving={saving} />
+          {state.divisions.length > 0 && (
+            <section className="card space-y-2" aria-labelledby="wizard-preview-divisions">
+              <h2 id="wizard-preview-divisions" className="text-lg font-bold text-yellow-400">{t('admin.divisions.wizard.previewTitle', { count: state.divisions.length })}</h2>
+              <ol className="list-decimal list-inside">
+                {state.divisions.map((d, i) => (
+                  <li key={i}>{d.name} · {t(d.kind === 'team' ? 'admin.divisions.kindTeam' : 'admin.divisions.kindIndividual')} · {t(`admin.divisions.gender.${d.gender}`)}</li>
+                ))}
+              </ol>
+              <p className="text-sm text-gray-400">{t('admin.divisions.wizard.previewHint')}</p>
+            </section>
+          )}
+        </>
       )}
 
       {/* Navigation */}

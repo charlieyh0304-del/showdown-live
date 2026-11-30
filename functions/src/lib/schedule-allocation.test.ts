@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import { teamMemberMap } from '../shared/rules/scheduling';
 import {
   allocateSchedule,
   getNextScheduleDate,
@@ -179,6 +180,19 @@ describe('allocateSchedule', () => {
     const sf1: RawMatch = { id: 'sf1', player1Id: '', player2Id: '', sourceMatch1: 'qf1', sourceMatch2: 'qf2' };
     const r = allocateSchedule([sf1], COURTS, baseSettings(), TOUR, { allMatches: [qf1, sf1] });
     expect(r.slots[0].scheduledTime).toBe('12:00'); // 11:30 종료 + 30분
+  });
+
+  it('부(M1d): 팀 명단의 선수가 다른 부 개인 경기에 이미 있으면 그 휴식을 지킨다 (members)', () => {
+    // p1: 개인 부 10:00 경기(1코트) + 단체 부 팀 T1의 명단. 단체 경기에는 팀원이 적혀 있지 않다.
+    const indiv = m('i1', 'p1', 'p2', { divisionId: 'men', scheduledDate: '2026-04-09', scheduledTime: '10:00', courtId: 'c1', status: 'pending' });
+    const team: RawMatch = { id: 't1', divisionId: 'mixed', type: 'team', team1Id: 'T1', team2Id: 'T2', team1Name: '1팀', team2Name: '2팀', status: 'pending' };
+    const members = teamMemberMap({ T1: { memberIds: ['p1', 'p3'] }, T2: { roster: [{ playerId: 'p5' }] } });
+    const settings = baseSettings({ dayStart: 10 * 60 });
+    const withRoster = allocateSchedule([team], COURTS, settings, TOUR, { allMatches: [indiv, team], members });
+    expect(withRoster.slots[0].scheduledTime).toBe('11:00'); // 10:30 종료 + 30분
+    // 명단 없이는 같은 사람인 줄 몰라 바로 옆 코트 10:00에 넣는다 (members가 실제로 쓰이는지 고정)
+    const without = allocateSchedule([team], COURTS, settings, TOUR, { allMatches: [indiv, team] });
+    expect(without.slots[0].scheduledTime).toBe('10:00');
   });
 
   it('label은 player 이름 우선, 없으면 team 이름 / status 보존', () => {

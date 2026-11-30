@@ -7,6 +7,9 @@ import { rankingConfigUpdate, timeLimitRuleUpdate } from "../lib/tournament-upda
 import { teamCompositionRuleUpdate } from "../lib/team-ops";
 import { rulesLayerUpdate } from "../lib/rules-update";
 import { resolveCompetitionRules } from "../shared/rules/competitionRules";
+import { DIVISION_SCOPED_KEYS, divisionNode, divisionOfStageId, divisionView, hasDivisionNodes, listDivisions, scopeTournamentUpdate } from "../shared/rules/divisions";
+
+const str = (v: unknown): string => (typeof v === "string" ? v : "");
 
 // ===== PIN brute force 방어: RTDB 기반 rate limiter =====
 const RL_WINDOW_MS = 10 * 60 * 1000;   // 10분 윈도우
@@ -93,14 +96,24 @@ export async function createTournament(input: Record<string, unknown>): Promise<
 }
 
 export async function updateTournament(input: Record<string, unknown>): Promise<string> {
-  const { tournamentId, rankingUpTo, outOfRange, thirdPlace, fifthToEighth, classificationGroups, timeLimitMinutes, timeLimitUnit, goldenGoalMode, ibsaSanctioned, stageId, teamComposition, ...fields } = input;
+  const { tournamentId, rankingUpTo, outOfRange, thirdPlace, fifthToEighth, classificationGroups, timeLimitMinutes, timeLimitUnit, goldenGoalMode, ibsaSanctioned, stageId, teamComposition, divisionId, ...fields } = input;
   const updates: Record<string, unknown> = { ...fields, updatedAt: Date.now() };
   delete updates.tournamentId;
+  delete updates.divisions;
+  delete updates.activeDivisionId;
+  // 부(M1d): 부 범위 필드(stages·seeds·qualifyingConfig …)·부 규칙은 그 부에 쓴다. 부가 여럿인데 부를 정하지 않으면 묻는다.
+  const rawSnap = await db.ref(`tournaments/${tournamentId}`).once("value");
+  const raw = rawSnap.exists() ? rawSnap.val() as Record<string, unknown> : {};
+  const multi = hasDivisionNodes(raw);
+  const did = multi ? (str(divisionId) || divisionOfStageId(raw, stageId) || "") : "";
+  if (multi && !did && Object.keys(fields).some(k => (DIVISION_SCOPED_KEYS as readonly string[]).includes(k.split("/")[0]))) {
+    return JSON.stringify({ error: "부가 여러 개인 대회입니다. 어느 부의 설정인지 divisionId를 주세요.", code: "division_required", divisions: listDivisions(raw).map(d => ({ id: d.id, name: d.name })) });
+  }
+  const view = did ? divisionView(raw, did) : raw;
 
   // 시간 제한·골든골·IBSA 승인 (M0f): 규칙 층(rules/scoring, 스테이지면 stages/{키}/rules/scoring)에 쓴다
   if (timeLimitMinutes !== undefined || timeLimitUnit !== undefined || goldenGoalMode !== undefined || ibsaSanctioned !== undefined) {
-    const curSnap = await db.ref(`tournaments/${tournamentId}`).once("value");
-    const curData = curSnap.exists() ? curSnap.val() as Record<string, unknown> : {};
+    const curData = view;
     const tl = timeLimitRuleUpdate(curData, { timeLimitMinutes, timeLimitUnit, goldenGoalMode, ibsaSanctioned, stageId }, "rules" in fields);
     if ("error" in tl) return JSON.stringify({ error: tl.error });
     Object.assign(updates, tl.updates);
@@ -108,8 +121,7 @@ export async function updateTournament(input: Record<string, unknown>): Promise<
 
   // 단체전 명단·교체 규칙 (M0h): 규칙 층 rules/teamComposition (스테이지면 stages/{키}/rules/teamComposition)
   if (teamComposition !== undefined) {
-    const curSnap = await db.ref(`tournaments/${tournamentId}`).once("value");
-    const curData = curSnap.exists() ? curSnap.val() as Record<string, unknown> : {};
+    const curData = view;
     const tc = teamCompositionRuleUpdate(curData, teamComposition, stageId, "rules" in fields);
     if ("error" in tc) return JSON.stringify({ error: tc.error });
     Object.assign(updates, tc.updates);
@@ -118,12 +130,13 @@ export async function updateTournament(input: Record<string, unknown>): Promise<
   // 순위결정전 설정: 레거시 rankingMatchConfig와 규칙 층 rules.finalRanking을 함께 쓴다
   // (rules.finalRanking이 레거시 값보다 우선하므로, 레거시만 쓰면 바뀌지 않는다)
   if (rankingUpTo !== undefined || outOfRange !== undefined || thirdPlace !== undefined || fifthToEighth !== undefined || classificationGroups !== undefined) {
-    const curSnap = await db.ref(`tournaments/${tournamentId}`).once("value");
-    const curData = curSnap.exists() ? curSnap.val() as Record<string, unknown> : {};
+    const curData = view;
     Object.assign(updates, rankingConfigUpdate(curData, { rankingUpTo, outOfRange, thirdPlace, fifthToEighth, classificationGroups }, "rules" in fields));
   }
 
-  await db.ref(`tournaments/${tournamentId}`).update(updates);
+  // 부를 고르면 규칙 층도 부 규칙(divisions/{did}/rules)으로
+  const scoped = did ? scopeTournamentUpdate(raw, did, updates, { rulesLayer: str(divisionId) ? "division" : "tournament" }) : updates;
+  await db.ref(`tournaments/${tournamentId}`).update(scoped);
   return JSON.stringify({ success: true, message: "대회 정보 수정 완료" });
 }
 
@@ -135,14 +148,23 @@ export async function updateRules(input: Record<string, unknown>): Promise<strin
   const tid = typeof input.tournamentId === "string" ? input.tournamentId : "";
   const snap = await db.ref(`tournaments/${tid}`).once("value");
   if (!tid || !snap.exists()) return JSON.stringify({ error: "대회를 찾을 수 없습니다." });
-  const cur = snap.val() as Record<string, unknown>;
+  const raw = snap.val() as Record<string, unknown>;
+  // 부(M1d): divisionId를 주면 부 규칙 층(divisions/{did}/rules), 부의 단계면 그 부의 단계 규칙. 없으면 대회 전체 규칙.
+  const multi = hasDivisionNodes(raw);
+  const did = multi ? (str(input.divisionId) || divisionOfStageId(raw, input.stageId) || "") : "";
+  if (multi && str(input.divisionId) && !divisionNode(raw, input.divisionId)) {
+    return JSON.stringify({ error: `부를 찾을 수 없습니다: ${str(input.divisionId)}`, code: "division_not_found", divisions: listDivisions(raw).map(d => ({ id: d.id, name: d.name })) });
+  }
+  const cur = did ? divisionView(raw, did) : raw;
   const r = rulesLayerUpdate(cur, input);
   if ("error" in r) return JSON.stringify({ error: r.error });
-  await db.ref(`tournaments/${tid}`).update({ ...r.updates, updatedAt: Date.now() });
+  const writes = did ? scopeTournamentUpdate(raw, did, r.updates, { rulesLayer: "division" }) : r.updates;
+  await db.ref(`tournaments/${tid}`).update({ ...writes, updatedAt: Date.now() });
   const fresh = (await db.ref(`tournaments/${tid}`).once("value")).val() as Record<string, unknown>;
-  const eff = resolveCompetitionRules(fresh, typeof input.stageId === "string" ? input.stageId : undefined);
+  const eff = resolveCompetitionRules(fresh, { divisionId: did || undefined, stageId: typeof input.stageId === "string" ? input.stageId : undefined });
   return JSON.stringify({
     success: true,
+    ...(did ? { layer: str(input.stageId) ? "stage" : "division", divisionId: did } : {}),
     changed: r.summary,
     rules: {
       standingsPoints: eff.standingsPoints,

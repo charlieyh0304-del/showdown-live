@@ -5,6 +5,7 @@ import { useAuth } from '@shared/hooks/useAuth';
 import { useMatches, useTournament } from '@shared/hooks/useFirebase';
 import { flowGroupLabel } from '@shared/utils/flowText';
 import { hasUndecidedParticipant } from '@shared/utils/bracketSkeleton';
+import { divisionIdOfMatch, divisionView, hasDivisionNodes, matchDivisionName } from '@shared/rules/divisions';
 import type { Match, MatchStatus } from '@shared/types';
 
 const STATUS_COLORS: Record<MatchStatus, string> = {
@@ -203,6 +204,9 @@ export default function RefereeHome() {
             // disabled 대신 aria-disabled로 두어 스크린리더 사용자도 목록에서 찾고 이유를 들을 수 있게 한다.
             const notReady = match.status === 'pending' && hasUndecidedParticipant(match);
             const notReadyId = `match-not-ready-${match.id}`;
+            // 부(M1d): 부가 여럿이면 경기의 부 이름을 보이고 읽는다. 조 이름은 그 부의 단계에서 찾는다.
+            const divisionName = tournament ? matchDivisionName(tournament, match) : '';
+            const groupTour = tournament && hasDivisionNodes(tournament) ? divisionView(tournament, divisionIdOfMatch(tournament, match)) : tournament;
             return (
               <button
                 key={match.id}
@@ -213,16 +217,17 @@ export default function RefereeHome() {
                 aria-describedby={notReady ? notReadyId : undefined}
                 className={`card w-full text-left transition-colors ${notReady ? 'opacity-70 cursor-not-allowed' : 'hover:border-yellow-400 cursor-pointer'}`}
                 onClick={() => { if (!notReady) handleMatchClick(match); }}
-                aria-label={`${getMatchLabel(match)}, ${STATUS_LABELS[match.status]}${match.courtName ? `, ${t('referee.home.court')} ${match.courtName}` : ''}${match.scheduledTime ? `, ${match.scheduledTime}` : ''}`}
+                aria-label={`${divisionName ? `${divisionName}, ` : ''}${getMatchLabel(match)}, ${STATUS_LABELS[match.status]}${match.courtName ? `, ${t('referee.home.court')} ${match.courtName}` : ''}${match.scheduledTime ? `, ${match.scheduledTime}` : ''}`}
               >
                 <div className="flex items-center justify-between mb-2">
                   <div className="flex items-center gap-2">
                     {match.type === 'team' && (
                       <span className="px-2 py-0.5 rounded bg-purple-700 text-purple-100 text-xs font-bold">{t('referee.home.teamMatch')}</span>
                     )}
+                    {divisionName && <span className="px-2 py-0.5 rounded bg-indigo-800 text-indigo-100 text-xs font-bold">{divisionName}</span>}
                     <span className="text-lg font-bold">{getMatchLabel(match)}</span>
                     {match.roundLabel && <span className="text-xs bg-gray-700 px-2 py-0.5 rounded">{match.roundLabel}</span>}
-                    {match.groupId && <span className="text-xs bg-blue-900 px-2 py-0.5 rounded">{flowGroupLabel(tournament, match.groupId, t) ?? `${match.groupId}${t('common.units.group')}`}</span>}
+                    {match.groupId && <span className="text-xs bg-blue-900 px-2 py-0.5 rounded">{flowGroupLabel(groupTour, match.groupId, t) ?? `${match.groupId}${t('common.units.group')}`}</span>}
                   </div>
                   <span className={`px-3 py-1 rounded-full text-sm font-bold ${STATUS_COLORS[match.status]}`}>
                     {STATUS_LABELS[match.status]}

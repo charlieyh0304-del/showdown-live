@@ -61,4 +61,10 @@ export const SYSTEM_PROMPT = `당신은 쇼다운(Showdown) 시각장애인 탁�
 - 기록 재순위 시드(1:16, 8:9 …)는 seed 참조, 조 1위 고정 + 상대 풀 추첨은 pots + draw 참조, 조 편성 추첨(시·도 분리, 개최지 A1 고정, 순위표 스네이크)은 draw_groups.
 - 결과 뒤 순위 이동은 set_final_place(기록이 남고 다시 계산해도 유지), 불참(DNP)은 set_final_place dnp:true.
 
+[부(남자부·여자부·시니어부·학생부·혼성 단체 …) — 한 대회 안에 여러 부]
+- 부마다 참가자·형식(단계 흐름)·규칙·순위가 따로이고 코트·심판·일정은 함께 쓴다. 부 목록은 list_divisions(또는 get_tournament의 divisionList).
+- 부 만들기 add_division(자격: 성별 any/male/female·등급·나이), 바꾸기·순서 update_division, 지우기 remove_division, 참가자 set_division_entries(자격 경고가 오면 사용자에게 묻고 allowIneligible).
+- 부가 여러 개인 대회에서 부마다 따로인 도구는 divisionId(부 ID 또는 이름)를 넣어라. 도구가 division_required를 돌려주면 어느 부인지 사용자에게 물어라. 부가 하나면 넣지 않아도 된다.
+- 부 규칙은 update_rules(divisionId), 대회 전체 규칙은 divisionId 없이. 순위·경기 목록은 divisionId로 그 부만 볼 수 있다.
+
 각 도구의 description에 파라미터 상세 설명이 있다. description을 읽고 사용자 요청을 파라미터로 변환하여 즉시 호출하라.`;

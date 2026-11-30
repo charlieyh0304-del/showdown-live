@@ -4,9 +4,10 @@ import { calculateMatchCount, countPlayableMatches } from '@shared/utils/tournam
 import { showWarning } from '@shared/utils/toast';
 import { showConfirm } from '@shared/utils/confirm';
 import { CLEARED_SCHEDULE_FIELDS, buildManualScheduleUpdate, combineWriteResults, notifyWriteOutcome, scheduleKeepMatchIds, type WriteResult } from '@shared/utils/dataWrites';
-import type { Match, MatchStatus, MatchUpdate, ScheduleSlot, Tournament } from '@shared/types';
+import type { Match, MatchStatus, MatchUpdate, ScheduleSlot, Team, Tournament } from '@shared/types';
 import { resolveCompetitionRules, type TournamentLike } from '@shared/rules/competitionRules';
-import { allocateMatches, toAllocMatch, toFixedMatches } from '@shared/rules/scheduling';
+import { allocateMatches, teamMemberMap, toAllocMatch, toFixedMatches } from '@shared/rules/scheduling';
+import { findDivision, hasDivisionNodes, matchDivisionName, matchesOfDivision } from '@shared/rules/divisions';
 import { firstSameTimeConflict, manualScheduleIssues } from '@shared/rules/adminOps';
 
 // Firebase can return arrays as objects with numeric keys; ensure we always get an array
@@ -48,18 +49,32 @@ export interface ScheduleTabProps {
   updateMatchesBulk: (updates: Array<{ matchId: string; data: MatchUpdate }>) => Promise<void>;
   updateScheduleSlot: (slot: Omit<ScheduleSlot, 'id'>) => Promise<void>;
   participantCount: number;
+  /** 팀 명단: 개인 부와 단체 부에 함께 나가는 선수를 한 사람으로 보고 휴식·겹침을 검사한다 (M1d) */
+  teams?: ReadonlyArray<Pick<Team, 'id' | 'memberIds' | 'roster'>>;
+  /** 부가 있는 대회에서 고른 부 (배정·보기 범위를 '이 부만'으로 좁힐 수 있다) */
+  divisionId?: string | null;
 }
 
-export default function ScheduleTab({ tournament, matches, courts: allCourts, referees, schedule, setScheduleBulk, updateMatch, updateMatchesBulk, updateScheduleSlot, participantCount }: ScheduleTabProps) {
+export default function ScheduleTab({ tournament, matches: allMatches, courts: allCourts, referees, schedule: allSchedule, setScheduleBulk, updateMatch, updateMatchesBulk, updateScheduleSlot, participantCount, teams = [], divisionId = null }: ScheduleTabProps) {
   const { t } = useTranslation();
+  // 부(M1d): 코트·일정은 모든 부가 함께 쓴다. 범위 '이 부만'이면 그 부의 경기만 보고 배정하며, 다른 부의 일정은 고정 점유(코트·선수)로 남긴다.
+  const multi = !!divisionId && hasDivisionNodes(tournament);
+  const division = multi ? findDivision(tournament, divisionId) : null;
+  const [range, setRange] = useState<'all' | 'division'>('all');
+  const divisionOnly = multi && range === 'division' && !!division;
+  const matches = useMemo(() => (divisionOnly ? matchesOfDivision(tournament, allMatches, divisionId!) : allMatches), [divisionOnly, tournament, allMatches, divisionId]);
+  const scopeIds = useMemo(() => new Set(matches.map(m => m.id)), [matches]);
+  const schedule = useMemo(() => (divisionOnly ? allSchedule.filter(s => scopeIds.has(s.matchId)) : allSchedule), [divisionOnly, allSchedule, scopeIds]);
+  const otherMatchIds = useMemo(() => allMatches.filter(m => !scopeIds.has(m.id)).map(m => m.id), [allMatches, scopeIds]);
+  const members = useMemo(() => teamMemberMap(teams as Array<{ id: string; memberIds?: unknown; roster?: unknown }>), [teams]);
   // 대회에 배정된 경기장만 필터 (경기 또는 스케줄에서 사용된 courtId)
   const courts = useMemo(() => {
     const usedCourtIds = new Set<string>();
-    for (const m of matches) { if (m.courtId) usedCourtIds.add(m.courtId); }
-    for (const s of schedule) { if (s.courtId) usedCourtIds.add(s.courtId); }
+    for (const m of allMatches) { if (m.courtId) usedCourtIds.add(m.courtId); }
+    for (const s of allSchedule) { if (s.courtId) usedCourtIds.add(s.courtId); }
     if (usedCourtIds.size === 0) return allCourts; // 아직 배정 전이면 전체 표시
     return allCourts.filter(c => usedCourtIds.has(c.id));
-  }, [allCourts, matches, schedule]);
+  }, [allCourts, allMatches, allSchedule]);
   const [startTime, setStartTime] = useState('09:00');
   const [interval, setInterval_] = useState(30);
   const [endTime, setEndTime] = useState('19:00');
@@ -87,12 +102,13 @@ export default function ScheduleTab({ tournament, matches, courts: allCourts, re
   // 경기 하나를 옮길 때의 문제: 같은 시각 선수 겹침(막는다), 휴식 부족·코트 겹침(확인 후 저장).
   // 판정은 shared/rules/adminOps manualScheduleIssues (챗봇 reschedule_match와 같은 함수). 저장 안 한 다른 경기 편집도 반영한다.
   const scheduleIssuesFor = useCallback((matchId: string, edit: { scheduledDate: string; scheduledTime: string; courtId: string }) => {
-    const effective = matches.map(m => {
+    // 모든 부의 경기로 본다: 한 선수가 여러 부에 나가면 같은 사람이다
+    const effective = allMatches.map(m => {
       const e = manualEdits[m.id];
       return { ...(m as unknown as Record<string, unknown>), id: m.id, scheduledDate: e?.scheduledDate || m.scheduledDate || '', scheduledTime: e?.scheduledTime || m.scheduledTime || '', courtId: e?.courtId || m.courtId || '' };
     });
-    return manualScheduleIssues(matchId, { date: edit.scheduledDate, time: edit.scheduledTime, courtId: edit.courtId }, effective, tournament, interval);
-  }, [matches, manualEdits, tournament, interval]);
+    return manualScheduleIssues(matchId, { date: edit.scheduledDate, time: edit.scheduledTime, courtId: edit.courtId }, effective, tournament, interval, members);
+  }, [allMatches, manualEdits, tournament, interval, members]);
 
   const checkPlayerTimeConflict = useCallback((matchId: string, date: string, time: string, courtId = ''): string | null => {
     if (!date || !time) return null;
@@ -187,13 +203,14 @@ export default function ScheduleTab({ tournament, matches, courts: allCourts, re
           results.push(await updateMatch(match.id, CLEARED_SCHEDULE_FIELDS));
         }
       }
-      await setScheduleBulk([]);
+      // 범위가 '이 부만'이면 다른 부의 일정 슬롯은 남긴다
+      await setScheduleBulk([], divisionOnly ? otherMatchIds : undefined);
       setManualEdits({});
       notifyWriteOutcome(combineWriteResults(results), t);
     } finally {
       setResettingSchedule(false);
     }
-  }, [matches, updateMatch, setScheduleBulk, t]);
+  }, [matches, updateMatch, setScheduleBulk, t, divisionOnly, otherMatchIds]);
 
   const sortedMatches = useMemo(() => {
     return [...matches].sort((a, b) => {
@@ -227,7 +244,8 @@ export default function ScheduleTab({ tournament, matches, courts: allCourts, re
 
     // 경기 수 초과 검증
     // BYE(부전승) 경기는 치르지 않으므로 세지 않는다
-    const maxAllowed = expectedMatchCount.total;
+    // 부가 있는 대회는 부마다 형식이 달라 대회 단위 예상 경기 수로 검사하지 않는다
+    const maxAllowed = hasDivisionNodes(tournament) ? 0 : expectedMatchCount.total;
     const playableCount = countPlayableMatches(matches);
     if (maxAllowed > 0 && playableCount > maxAllowed) {
       showWarning(t('admin.tournamentDetail.scheduleTab.matchCountExceeded', {
@@ -262,7 +280,7 @@ export default function ScheduleTab({ tournament, matches, courts: allCourts, re
       const asRaw = (m: Match) => m as unknown as Record<string, unknown> & { id: string };
       const targetIds = new Set(targetMatches.map(m => m.id));
       const allocation = allocateMatches(
-        targetMatches.map(m => toAllocMatch(asRaw(m), tournament, restOverride === '' ? null : Number(restOverride))),
+        targetMatches.map(m => toAllocMatch(asRaw(m), tournament, restOverride === '' ? null : Number(restOverride), members)),
         courts.map(c => ({ id: c.id, name: c.name })),
         {
           dayStart: toMin(startTime),
@@ -273,8 +291,10 @@ export default function ScheduleTab({ tournament, matches, courts: allCourts, re
           matchDuration: interval,
           scheduleDates: [],
           effectiveStartDate: scheduleDate,
+          // 한 부만 배정하면 다른 부가 이미 쓰는 코트 시간을 피한다
+          respectFixedCourts: divisionOnly,
         },
-        toFixedMatches(matches.map(asRaw), targetIds),
+        toFixedMatches(allMatches.map(asRaw), targetIds, members),
       );
       const byId = new Map(matches.map(m => [m.id, m]));
 
@@ -316,11 +336,11 @@ export default function ScheduleTab({ tournament, matches, courts: allCourts, re
       // 슬롯은 matchId 기준으로 저장되므로 재생성해도 누적되지 않는다.
       // - 미배정만 배정: 기존 경기의 기존 슬롯은 모두 유지
       // - 전체 재배정: 이번에 다시 배정하지 않은 완료 경기의 슬롯만 유지
-      await setScheduleBulk(newSlots, scheduleKeepMatchIds(matches, onlyUnassigned));
+      await setScheduleBulk(newSlots, [...scheduleKeepMatchIds(matches, onlyUnassigned), ...(divisionOnly ? otherMatchIds : [])]);
     } finally {
       setGenerating(false);
     }
-  }, [matches, courts, referees, tournament, startTime, interval, endTime, restOverride, nextDayStartTime, scheduleDate, onlyUnassigned, setScheduleBulk, updateMatchesBulk, expectedMatchCount.total, t, breakStart, breakEnd]);
+  }, [matches, courts, referees, tournament, startTime, interval, endTime, restOverride, nextDayStartTime, scheduleDate, onlyUnassigned, setScheduleBulk, updateMatchesBulk, expectedMatchCount.total, t, breakStart, breakEnd, allMatches, members, divisionOnly, otherMatchIds]);
 
   // Group schedule by date, then by time
   const dates = useMemo(() => {
@@ -346,6 +366,22 @@ export default function ScheduleTab({ tournament, matches, courts: allCourts, re
     <div className="space-y-6">
       <div className="card space-y-4">
         <h2 className="text-xl font-bold text-center">{t('admin.tournamentDetail.scheduleTab.title')}</h2>
+        {multi && division && (
+          <fieldset>
+            <legend className="text-sm text-gray-300 mb-1">{t('admin.divisions.scheduleRange.legend')}</legend>
+            <div className="flex flex-wrap gap-4">
+              <label className="flex items-center gap-2">
+                <input type="radio" name="schedule-division-range" value="all" checked={range === 'all'} onChange={() => setRange('all')} />
+                {t('admin.divisions.scheduleRange.all')}
+              </label>
+              <label className="flex items-center gap-2">
+                <input type="radio" name="schedule-division-range" value="division" checked={range === 'division'} onChange={() => setRange('division')} />
+                {t('admin.divisions.scheduleRange.division', { name: division.name })}
+              </label>
+            </div>
+            <p className="text-xs text-gray-400 mt-1">{t('admin.divisions.scheduleRange.hint')}</p>
+          </fieldset>
+        )}
         <div className="flex gap-4 flex-wrap">
           <div>
             <label className="block text-sm text-gray-300 mb-1">{t('admin.tournamentDetail.scheduleTab.dateLabel')}</label>
@@ -683,6 +719,7 @@ export default function ScheduleTab({ tournament, matches, courts: allCourts, re
                   <div className="flex items-center justify-between flex-wrap gap-2">
                     <div className="flex items-center gap-2">
                       <span className="text-gray-400 text-xs">R{match.round}</span>
+                      {matchDivisionName(tournament, match) && <span className="text-xs bg-indigo-900 px-2 py-0.5 rounded">{matchDivisionName(tournament, match)}</span>}
                       <span className="font-semibold text-sm">{matchLabel}</span>
                       <span className={`px-2 py-0.5 rounded text-xs font-bold ${STATUS_COLORS[match.status]}`}>
                         {STATUS_ICONS[match.status]} {t(STATUS_LABEL_KEYS[match.status])}

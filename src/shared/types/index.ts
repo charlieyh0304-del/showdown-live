@@ -6,6 +6,8 @@ import type { FlowOverride, StageFlow } from '../rules/progression';
 export type { CompetitionRulesInput } from '../rules/competitionRules';
 export type { RosterEntry, StaffEntry, StaffRole, TeamLineup, VisualClass } from '../rules/teamComposition';
 export type { FlowGroup, FlowOverride, SourceRef, StageFlow } from '../rules/progression';
+export type { DivisionEligibility, DivisionGender, DivisionInfo, DivisionKind, DivisionNode } from '../rules/divisions';
+import type { DivisionNode } from '../rules/divisions';
 
 // ===== 대회 유형 =====
 export type TournamentType = 'individual' | 'team' | 'randomTeamLeague';
@@ -251,6 +253,16 @@ export interface Tournament {
   flowGenerated?: Record<string, Record<string, number>>;
   /** 시드 추첨 seed (흐름 단계의 추첨 재현용) */
   drawSeed?: string;
+  /** 관리자 순위 이동·불참 (shared/rules/finalRanking.ts) */
+  placeOverrides?: Record<string, { place: number; at: number; note?: string }>;
+  dnp?: Record<string, boolean>;
+  /**
+   * 부(division, M1d): 남자부·여자부·혼성 단체 … (shared/rules/divisions.ts). 없으면 기존 대회 = 기본 부 하나.
+   * 부가 있으면 stages·seeds 등 부 범위 필드는 부 노드에 있다(divisionView로 읽는다).
+   */
+  divisions?: Record<string, DivisionNode>;
+  /** 부 보기(divisionView)가 붙인다. DB에는 저장하지 않는다. */
+  activeDivisionId?: string;
   createdAt: number;
   updatedAt: number;
 }
@@ -500,7 +512,7 @@ export interface Match {
   player2Seed?: number;
   /** 흐름 단계 토너먼트 경기 키 (R1-M1, P3): 다음 단계가 승자/패자를 참조한다 */
   matchKey?: string;
-  /** 부(division) 대비 (흐름 단계가 넘긴다) */
+  /** 부(division, M1d): 이 경기가 속한 부 (shared/rules/divisions.ts). 없으면 단계로 찾고, 그래도 없으면 기본(첫) 부 */
   divisionId?: string;
   /** @deprecated 구 클라이언트 BYE 표시. 읽기만 한다(새 코드는 isBye를 쓴다). */
   bye?: boolean;

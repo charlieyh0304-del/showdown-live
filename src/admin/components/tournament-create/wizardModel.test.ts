@@ -8,7 +8,9 @@ import {
   localDateString,
   nearestBracketRoundKey,
   validStartRounds,
+  wizardDivisionIssues,
   wizardReducer,
+  withWizardDivisions,
   type Action,
   type WizardState,
 } from './wizardModel';
@@ -272,5 +274,42 @@ describe('wizard rules step → saved rules', () => {
     expect(s.step).toBe(WIZARD_STEP.rules);
     s = wizardReducer(s, { type: 'PREV_STEP' });
     expect(s.step).toBe(WIZARD_STEP.participants);
+  });
+});
+
+// ===== 부 나누기 (M1d) =====
+describe('wizard divisions (M1d)', () => {
+  it('add / update / move / remove, and a single division by default', () => {
+    let s = createDefaultState('2025-10-18');
+    expect(s.divisions).toEqual([]);
+    s = wizardReducer(s, { type: 'ADD_DIVISION' });
+    s = wizardReducer(s, { type: 'ADD_DIVISION' });
+    s = wizardReducer(s, { type: 'UPDATE_DIVISION', index: 0, patch: { name: '남자 개인전', gender: 'male' } });
+    s = wizardReducer(s, { type: 'UPDATE_DIVISION', index: 1, patch: { name: '혼성 단체전', kind: 'team' } });
+    s = wizardReducer(s, { type: 'MOVE_DIVISION', index: 1, direction: -1 });
+    expect(s.divisions.map(d => d.name)).toEqual(['혼성 단체전', '남자 개인전']);
+    expect(wizardReducer(s, { type: 'MOVE_DIVISION', index: 0, direction: -1 })).toBe(s);
+    s = wizardReducer(s, { type: 'REMOVE_DIVISION', index: 0 });
+    expect(s.divisions).toEqual([{ name: '남자 개인전', kind: 'individual', gender: 'male' }]);
+  });
+
+  it('issues: blank and duplicate names', () => {
+    expect(wizardDivisionIssues([{ name: '', kind: 'individual', gender: 'any' }, { name: '여자부', kind: 'individual', gender: 'female' }, { name: '여자 부', kind: 'individual', gender: 'female' }]))
+      .toEqual([{ index: 0, code: 'name_required' }, { index: 2, code: 'duplicate_name' }]);
+    expect(wizardDivisionIssues([])).toEqual([]);
+  });
+
+  it('saved document: no divisions = unchanged legacy shape; divisions each get the wizard format', () => {
+    const state = createDefaultState('2025-10-18');
+    const doc = buildTournamentFromWizard(state, { now: 10 });
+    expect(withWizardDivisions(doc, [], 10)).toBe(doc);
+    const out = withWizardDivisions(doc, [{ name: '남자', kind: 'individual', gender: 'male' }, { name: '여자', kind: 'individual', gender: 'female' }], 10) as Record<string, unknown>;
+    expect(out.stages).toBeUndefined();
+    const divs = out.divisions as Record<string, { name: string; stages?: Array<{ id: string }>; eligibility: { gender: string } }>;
+    const list = Object.values(divs);
+    expect(list.map(d => [d.name, d.eligibility.gender])).toEqual([['남자', 'male'], ['여자', 'female']]);
+    const ids = list.flatMap(d => (d.stages ?? []).map(x => x.id));
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(ids.length).toBe(((doc as { stages?: unknown[] }).stages ?? []).length * 2);
   });
 });

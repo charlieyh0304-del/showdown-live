@@ -13,6 +13,7 @@ import { isTeamType } from "../shared/rules/competitionRules";
 import { usesFlow, type FlowTournamentLike } from "../shared/rules/progression";
 import { planReadyFlowGenerations, type FlowGenerationPlan } from "../shared/rules/flowGenerate";
 import type { MatchLike } from "../shared/rules/standings";
+import { divisionNode, divisionOfStageId, divisionView, hasDivisionNodes, listDivisions, matchesOfDivision } from "../shared/rules/divisions";
 
 type Data = Record<string, unknown>;
 
@@ -34,20 +35,39 @@ export interface FlowAdvanceReport {
   lostClaims: string[];
 }
 
+/**
+ * 부(M1d)가 있는 대회는 부마다 따로 푼다(부의 단계·경기·규칙·참가자만). opts.divisionId면 그 부만,
+ * opts.stageId면 그 단계가 있는 부만.
+ */
 export async function generateReadyFlowStages(
   store: FlowStore,
   tid: string,
   now: number,
-  opts: { stageId?: string; respectOptOut: boolean },
+  opts: { stageId?: string; divisionId?: string; respectOptOut: boolean },
 ): Promise<FlowAdvanceReport> {
   const report: FlowAdvanceReport = { generated: [], lostClaims: [] };
-  const tour = await store.getTournament();
-  if (!tour || !usesFlow(tour)) return { ...report, skipped: "not_flow" };
-  if (opts.respectOptOut && tour.autoAdvance === false) return { ...report, skipped: "opt_out" };
+  const raw = await store.getTournament();
+  if (!raw) return { ...report, skipped: "not_flow" };
+  const multi = hasDivisionNodes(raw);
+  const stageDivision = multi && opts.stageId ? divisionOfStageId(raw, opts.stageId) : null;
+  const dids: Array<string | null> = !multi ? [null]
+    // 없는 부 ID(지운 부·잘못된 값)면 모든 부를 본다 (첫 부로 잘못 풀지 않게)
+    : opts.divisionId && divisionNode(raw, opts.divisionId) ? [opts.divisionId]
+      : stageDivision ? [stageDivision]
+        : listDivisions(raw).map(d => d.id);
+  const views = dids.map(did => ({ did, tour: did ? divisionView(raw, did) : raw })).filter(v => usesFlow(v.tour));
+  if (views.length === 0) return { ...report, skipped: "not_flow" };
+  if (opts.respectOptOut && raw.autoAdvance === false) return { ...report, skipped: "opt_out" };
   const all = await store.getMatches();
-  const matches: MatchLike[] = Object.entries(all).map(([id, m]) => ({ id, ...m }));
-  const teams = isTeamType(tour.type) ? await store.getTeams() : {};
-  const { plans } = planReadyFlowGenerations(tid, tour as FlowTournamentLike, matches, { makeKey: () => store.makeKey(), now, teams }, { stageId: opts.stageId });
+  const allMatches: MatchLike[] = Object.entries(all).map(([id, m]) => ({ id, ...m }));
+  const needTeams = views.some(v => isTeamType(v.tour.type));
+  const teams = needTeams ? await store.getTeams() : {};
+  const plans: FlowGenerationPlan[] = [];
+  for (const v of views) {
+    const matches = v.did ? matchesOfDivision(raw, allMatches, v.did) : allMatches;
+    const r = planReadyFlowGenerations(tid, v.tour as FlowTournamentLike, matches, { makeKey: () => store.makeKey(), now, teams: isTeamType(v.tour.type) ? teams : {} }, { stageId: opts.stageId });
+    plans.push(...r.plans);
+  }
   if (plans.length === 0) return { ...report, skipped: "nothing_ready" };
   for (const plan of plans) await commitPlan(store, plan, now, report);
   return report;

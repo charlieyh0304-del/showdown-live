@@ -91,7 +91,8 @@ function matchBase(tid: string, tour: TournamentLike, stage: FlowStage, deps: Fl
     ...(isTeam ? { team1Id: '', team2Id: '', team1Name: labels.undecided, team2Name: labels.undecided } : {}),
     sets: [emptySet()], currentSet: 0, player1Timeouts: 0, player2Timeouts: 0, winnerId: null,
     createdAt: deps.now + order.n++,
-    ...(stage.flow?.divisionId ? { divisionId: stage.flow.divisionId } : {}),
+    // 부(M1d): 부 보기(divisionView)로 만들면 그 부, 흐름에 적힌 부가 있으면 그것
+    ...(stage.flow?.divisionId || typeof tour.activeDivisionId === 'string' ? { divisionId: stage.flow?.divisionId || tour.activeDivisionId } : {}),
   };
 }
 

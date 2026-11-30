@@ -5,6 +5,15 @@
  * - get_schedule, list_teams
  */
 import { db } from "../db-helpers";
+import { divisionIdOfMatch, divisionsOfParticipant, hasDivisionNodes, listDivisions, matchesOfDivision, resolveDivisionArg } from "../shared/rules/divisions";
+
+type Data = Record<string, unknown>;
+
+/** 부(M1d) 요약: 이름·종류·자격·참가자 수·단계 수 (부가 없는 대회는 빈 배열) */
+export function divisionSummary(t: Data): Array<Data> {
+  if (!hasDivisionNodes(t)) return [];
+  return listDivisions(t).map(d => ({ id: d.id, name: d.name, kind: d.kind, order: d.order, eligibility: d.eligibility, entryCount: d.entries?.length ?? 0, stageIds: d.stageIds }));
+}
 
 export async function listTournaments(): Promise<string> {
   const snap = await db.ref("tournaments").once("value");
@@ -19,22 +28,47 @@ export async function listTournaments(): Promise<string> {
 export async function getTournament(tid: string): Promise<string> {
   const snap = await db.ref(`tournaments/${tid}`).once("value");
   if (!snap.exists()) return JSON.stringify({ error: "대회를 찾을 수 없습니다." });
-  return JSON.stringify({ id: tid, ...snap.val() });
+  const t = snap.val() as Data;
+  const divs = divisionSummary(t);
+  return JSON.stringify({ id: tid, ...t, ...(divs.length ? { divisionList: divs } : {}) });
 }
 
-export async function listPlayers(tid?: string): Promise<string> {
+/** 부(M1d): 부가 있는 대회는 선수마다 나가는 부(divisions)를 붙이고, divisionId를 주면 그 부의 참가자만 */
+export async function listPlayers(tid?: string, divisionId?: string): Promise<string> {
   const path = tid ? `tournamentPlayers/${tid}` : "players";
   const snap = await db.ref(path).once("value");
   if (!snap.exists()) return JSON.stringify([]);
-  const list = Object.entries(snap.val()).map(([id, v]) => ({ id, ...(v as object) }));
+  let list: Array<Data & { id: string }> = Object.entries(snap.val()).map(([id, v]) => ({ id, ...(v as object) }));
+  if (tid) {
+    const t = ((await db.ref(`tournaments/${tid}`).once("value")).val() ?? {}) as Data;
+    if (hasDivisionNodes(t)) {
+      const teams = Object.entries(((await db.ref(`teams/${tid}`).once("value")).val() ?? {}) as Record<string, Data>).map(([id, tm]) => ({ ...tm, id }));
+      list = list.map(p => ({ ...p, divisions: divisionsOfParticipant(t, p.id, teams).map(d => d.name) }));
+      if (divisionId) {
+        const r = resolveDivisionArg(t, divisionId);
+        if (!r.ok) return JSON.stringify({ error: `부를 찾을 수 없습니다: ${divisionId}`, code: r.code, divisions: r.divisions });
+        const ids = new Set(listDivisions(t).find(d => d.id === r.divisionId)?.entries ?? []);
+        list = list.filter(p => ids.has(p.id));
+      }
+    }
+  }
   return JSON.stringify(list.slice(0, 100));
 }
 
-export async function listMatches(tid: string, statusFilter?: string): Promise<string> {
+export async function listMatches(tid: string, statusFilter?: string, divisionId?: string): Promise<string> {
   const snap = await db.ref(`matches/${tid}`).once("value");
   if (!snap.exists()) return JSON.stringify({ matches: [], summary: "경기 없음" });
   type ME = Record<string, unknown> & { id: string };
-  const rawList: ME[] = Object.entries(snap.val()).map(([id, v]) => ({ id, ...(v as Record<string, unknown>) }));
+  let rawList: ME[] = Object.entries(snap.val()).map(([id, v]) => ({ id, ...(v as Record<string, unknown>) }));
+  // 부(M1d): 경기마다 부 이름, divisionId를 주면 그 부만
+  const tour = ((await db.ref(`tournaments/${tid}`).once("value")).val() ?? {}) as Data;
+  const multi = hasDivisionNodes(tour);
+  const divName = new Map(listDivisions(tour).map(d => [d.id, d.name]));
+  if (multi && divisionId) {
+    const r = resolveDivisionArg(tour, divisionId);
+    if (!r.ok) return JSON.stringify({ error: `부를 찾을 수 없습니다: ${divisionId}`, code: r.code, divisions: r.divisions });
+    rawList = matchesOfDivision(tour, rawList as Array<ME & { divisionId?: unknown; stageId?: unknown }>, r.divisionId);
+  }
   let filtered = rawList;
   if (statusFilter) filtered = filtered.filter(m => m.status === statusFilter);
 
@@ -52,6 +86,7 @@ export async function listMatches(tid: string, statusFilter?: string): Promise<s
       p1: m.player1Name || m.team1Name || "", p2: m.player2Name || m.team2Name || "",
       score, winner: winner || "",
       groupId: m.groupId, stageId: m.stageId,
+      ...(multi ? { division: divName.get(divisionIdOfMatch(tour, m as { divisionId?: unknown; stageId?: unknown })) } : {}),
       bracketRound: m.bracketRound, roundLabel: m.roundLabel,
     };
   });

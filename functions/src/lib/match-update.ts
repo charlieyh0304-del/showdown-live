@@ -45,7 +45,7 @@ export function planMatchUpdate(match: Data, tournament: Data | null | undefined
     const w = str(winnerId);
     if (!w || (w !== s1 && w !== s2)) return { error: "부전승은 승자(winnerId)를 경기 참가자 중 하나로 지정해야 합니다." };
     const side: 1 | 2 = w === s1 ? 1 : 2;
-    const wo = resolveCompetitionRules(tournament, merged.stageId).walkover;
+    const wo = resolveCompetitionRules(tournament, { stageId: merged.stageId, divisionId: merged.divisionId }).walkover;
     updates.sets = buildWalkoverSets(rules, wo, side, w);
     updates.status = "completed";
     updates.winnerId = w;

@@ -5,6 +5,7 @@ import { useMatches, useTournament, useTournamentLocalPlayers } from '@shared/ho
 import { matchSetWins } from '@shared/utils/scoring';
 import { normalizeResult, resultContextFor } from '@shared/rules/standings';
 import { walkoverKind } from '@shared/rules/walkover';
+import { allStagesOf } from '@shared/rules/divisions';
 import type { Match, Tournament, TournamentStage } from '@shared/types';
 
 export default function PlayerProfileView() {
@@ -160,7 +161,7 @@ export default function PlayerProfileView() {
       {/* Matches grouped by stage + status tabs */}
       <PlayerMatchesByStage
         playerMatches={playerMatches}
-        stages={tournament.stages}
+        stages={allStagesOf(tournament) as unknown as TournamentStage[]}
         tournament={tournament}
         decodedName={decodedName}
         tournamentId={tournamentId!}

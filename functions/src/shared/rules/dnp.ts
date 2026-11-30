@@ -26,6 +26,8 @@ export const DNP_REASON = 'dnp';
 
 export interface DnpMatchLike extends MatchLike {
   id?: unknown;
+  /** 경기의 부 (M1d): 부 규칙 층(불참 처리·부전승 점수)을 읽는다 */
+  divisionId?: unknown;
   dnpForfeit?: unknown;
   voidedReason?: unknown;
   voidedFromStatus?: unknown;
@@ -40,7 +42,7 @@ export interface DnpMatchUpdate {
 const str = (v: unknown): string => (typeof v === 'string' ? v : '');
 
 function forfeitData(m: DnpMatchLike, tournament: (TournamentLike & { dnp?: unknown }) | null | undefined, winnerSide: 1 | 2, winnerId: string): Record<string, unknown> {
-  const rules = resolveCompetitionRules(tournament, m.stageId);
+  const rules = resolveCompetitionRules(tournament, { stageId: m.stageId, divisionId: m.divisionId });
   return {
     status: 'completed', winnerId, walkover: true, walkoverReason: DNP_REASON, dnpForfeit: true, doubleForfeit: null,
     sets: buildWalkoverSets(resolveMatchScoring(m, tournament), rules.walkover, winnerSide, winnerId),
@@ -85,7 +87,7 @@ export function dnpMatchUpdates(
     const oppId = mine === 1 ? s2 : s1;
     const oppSide: 1 | 2 = mine === 1 ? 2 : 1;
     const isGroup = !!str(m.groupId);
-    const policy = resolveCompetitionRules(tournament, m.stageId).dnp.groupPolicy;
+    const policy = resolveCompetitionRules(tournament, { stageId: m.stageId, divisionId: m.divisionId }).dnp.groupPolicy;
 
     if (on) {
       if (isGroup && policy === 'remove') {

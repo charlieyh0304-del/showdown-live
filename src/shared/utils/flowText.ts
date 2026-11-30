@@ -13,6 +13,7 @@ import {
   type SlotState,
   type SourceRef,
 } from '../rules/progression';
+import { allStagesOf } from '../rules/divisions';
 
 export type Translate = (key: string, opts?: Record<string, unknown>) => string;
 
@@ -50,11 +51,12 @@ export function flowLabels(t: Translate): FlowTextLabels {
 
 /**
  * 흐름 단계 조의 읽을 수 있는 이름('상위 그룹 1조'). 흐름 조 ID는 기계가 만든 값(fs…u1)이라 그대로 읽으면 안 된다.
- * 흐름 단계 조가 아니면 null (호출부가 기존 'A조' 문구를 쓴다).
+ * 흐름 단계 조가 아니면 null (호출부가 기존 'A조' 문구를 쓴다). 부 보기가 아닌 대회 원본을 넘겨도 된다.
  */
 export function flowGroupLabel(tournament: TournamentLike | null | undefined, groupId: string, t: Translate): string | null {
   if (!groupId) return null;
-  for (const s of flowStagesOf(tournament)) {
+  // 부(M1d): 부가 있는 대회는 단계가 부 노드에 있다. 모든 부의 단계에서 찾는다(단계·조 ID는 대회 전체에서 하나뿐).
+  for (const s of flowStagesOf({ stages: allStagesOf(tournament as Parameters<typeof allStagesOf>[0]) })) {
     if (!s.flow) continue;
     const g = s.groups.find(x => x.id === groupId);
     if (g) return t(`${K}.text.group`, { stage: s.name, group: g.name });

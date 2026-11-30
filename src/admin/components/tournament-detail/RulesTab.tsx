@@ -15,19 +15,32 @@ import { combineWriteResults, notifyTournamentWrite, notifyWriteOutcome, writeOr
 import { queueUpdate } from '@shared/utils/offlineQueue';
 import { showConfirm } from '@shared/utils/confirm';
 import type { Match, Tournament, TournamentStage } from '@shared/types';
+import { divisionView, findDivision, hasDivisionNodes, listDivisions, matchesOfDivision } from '@shared/rules/divisions';
+import { rulesEditorSubject, rulesLayerPayload, type RulesLayer } from '@shared/utils/divisionScope';
 
 interface RulesTabProps {
   tournament: Tournament;
   matches: Match[];
   updateTournament: (data: Partial<Tournament>) => Promise<boolean>;
+  /** 부(M1d)가 있는 대회에서 고른 부. 규칙 층(대회 전체 / 이 부)을 고를 수 있다. */
+  divisionId?: string | null;
 }
 
 /**
  * 대회 상세 '경기 규칙' 탭: tournaments/{tid}/rules와 단계별 덮어쓰기(stages[i].rules)를 편집한다.
  * 저장 결과는 written/queued/failed로 알린다(M0a 쓰기 도우미).
  */
-export default function RulesTab({ tournament, matches, updateTournament }: RulesTabProps) {
+export default function RulesTab({ tournament: rawTournament, matches: allMatches, updateTournament, divisionId }: RulesTabProps) {
   const { t } = useTranslation();
+  // 부(M1d): 대회 전체 층 또는 고른 부의 층을 편집한다. 부가 없는 대회는 대회 그대로(층 선택 없음).
+  const multi = hasDivisionNodes(rawTournament);
+  const division = multi ? findDivision(rawTournament, divisionId) ?? listDivisions(rawTournament)[0] : null;
+  const [layer, setLayer] = useState<RulesLayer>('division');
+  const tournament = useMemo(() => rulesEditorSubject(rawTournament, division?.id, layer), [rawTournament, division?.id, layer]);
+  const matches = useMemo(
+    () => (multi && layer === 'division' && division ? matchesOfDivision(rawTournament, allMatches, division.id) : allMatches),
+    [multi, layer, division, rawTournament, allMatches],
+  );
   // 편집 중이 아니면 저장된 값을 그대로 따라간다(다른 관리자의 변경도 바로 보인다).
   // 편집할 때마다 그때의 저장 값(base)을 함께 기억한다(3방향 병합): 화면과 저장에는 base에서 바꾼
   // 섹션만 편집 값을 쓰고 나머지는 지금 저장된 값을 쓴다. 그래서 편집하는 동안 다른 관리자·챗봇이 바꾼
@@ -41,7 +54,12 @@ export default function RulesTab({ tournament, matches, updateTournament }: Rule
   const summaryRef = useRef<HTMLDivElement>(null);
 
   const issues = useMemo(() => validateDraft(tournament, draft), [tournament, draft]);
-  const impact = useMemo(() => rulesChangeImpact(tournament, matches), [tournament, matches]);
+  const impact = useMemo(() => {
+    if (!multi || layer === 'division') return rulesChangeImpact(tournament, matches);
+    // 대회 층은 모든 부에 적용된다: 가장 큰 영향
+    const all = listDivisions(rawTournament).map(d => rulesChangeImpact(divisionView(rawTournament, d.id), matchesOfDivision(rawTournament, allMatches, d.id)));
+    return all.includes('finals') ? 'finals' : all.includes('started') ? 'started' : 'none';
+  }, [multi, layer, tournament, matches, rawTournament, allMatches]);
   const dirty = edit !== null && isDraftDirty(tournament, edit.draft, edit.base);
   const changedElsewhere = edit !== null && savedChangedSince(tournament, edit.base);
 
@@ -83,7 +101,7 @@ export default function RulesTab({ tournament, matches, updateTournament }: Rule
     setSaving(true);
     setStatus({ kind: 'info', text: t('admin.rulesEditor.save.saving') });
     try {
-      const payload = buildRulesWritePayload(tournament, edit.draft, edit.base);
+      const payload = rulesLayerPayload(rawTournament, division?.id, layer, buildRulesWritePayload(tournament, edit.draft, edit.base));
       const result = await writeOrQueue(
         () => updateTournament(payload as Partial<Tournament>),
         () => queueUpdate(`tournaments/${tournament.id}`, { ...payload, updatedAt: Date.now() }),
@@ -112,6 +130,33 @@ export default function RulesTab({ tournament, matches, updateTournament }: Rule
   return (
     <section className="space-y-6" aria-labelledby="rules-tab-title">
       <h2 id="rules-tab-title" className="text-2xl font-bold text-yellow-400">{t('admin.rulesEditor.title')}</h2>
+
+      {multi && division && (
+        <fieldset className="card p-4">
+          <legend className="font-semibold">{t('admin.divisions.rulesLayer.legend')}</legend>
+          <div className="flex flex-wrap gap-4 mt-2">
+            {(['division', 'tournament'] as const).map(l => (
+              <label key={l} className="flex items-center gap-2">
+                <input
+                  type="radio"
+                  name="rules-tab-layer"
+                  value={l}
+                  checked={layer === l}
+                  onChange={async () => {
+                    if (dirty && !await showConfirm({ message: t('admin.divisions.rulesLayer.discardConfirm') })) return;
+                    setEdit(null);
+                    setShowIssues(false);
+                    setStatus(null);
+                    setLayer(l);
+                  }}
+                />
+                {l === 'division' ? t('admin.divisions.rulesLayer.division', { name: division.name }) : t('admin.divisions.rulesLayer.tournament')}
+              </label>
+            ))}
+          </div>
+          <p className="text-sm text-gray-400 mt-2">{t(layer === 'division' ? 'admin.divisions.rulesLayer.divisionHint' : 'admin.divisions.rulesLayer.tournamentHint')}</p>
+        </fieldset>
+      )}
 
       {impact !== 'none' && (
         <div

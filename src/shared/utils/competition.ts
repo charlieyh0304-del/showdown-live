@@ -15,12 +15,12 @@ type RulesTournament = Partial<Tournament> | null | undefined;
 
 /** 기권/불참 부전승 세트 (규칙의 부전승 점수 × 이겨야 하는 세트 수) */
 export function walkoverSetsFor(
-  match: Pick<Match, 'type' | 'stageId' | 'appliedScoringRules' | 'roundLabel' | 'bracketRound'>,
+  match: Pick<Match, 'type' | 'stageId' | 'divisionId' | 'appliedScoringRules' | 'roundLabel' | 'bracketRound'>,
   tournament: RulesTournament,
   winnerSide: 1 | 2,
   winnerId: string,
 ): SetScore[] {
-  const rules = resolveCompetitionRules(tournament, match.stageId);
+  const rules = resolveCompetitionRules(tournament, { stageId: match.stageId, divisionId: match.divisionId });
   return buildWalkoverSets(resolveMatchScoring(match, tournament), rules.walkover, winnerSide, winnerId);
 }
 
@@ -29,7 +29,7 @@ export function walkoverSetsFor(
  * 부전승 점수 설정과 상관없다.
  */
 export function disqualificationSetsFor(
-  match: Pick<Match, 'type' | 'stageId' | 'appliedScoringRules' | 'roundLabel' | 'bracketRound'>,
+  match: Pick<Match, 'type' | 'stageId' | 'divisionId' | 'appliedScoringRules' | 'roundLabel' | 'bracketRound'>,
   tournament: RulesTournament,
   winnerSide: 1 | 2,
   winnerId: string,
@@ -42,13 +42,13 @@ export function disqualificationSetsFor(
  * 얻은 점수를 남기거나(IBSA 경기 포기) 부전승처럼 기록한다.
  */
 export function retirementSetsFor(
-  match: Pick<Match, 'type' | 'stageId' | 'appliedScoringRules' | 'roundLabel' | 'bracketRound' | 'sets'>,
+  match: Pick<Match, 'type' | 'stageId' | 'divisionId' | 'appliedScoringRules' | 'roundLabel' | 'bracketRound' | 'sets'>,
   tournament: RulesTournament,
   retiringSide: 1 | 2,
   winnerId: string,
   retiringId: string | null,
 ): SetScore[] {
-  const rules = resolveCompetitionRules(tournament, match.stageId);
+  const rules = resolveCompetitionRules(tournament, { stageId: match.stageId, divisionId: match.divisionId });
   const sets = Array.isArray(match.sets) ? match.sets : Object.values((match.sets ?? {}) as Record<string, SetScore>);
   return buildRetirementSets(sets, retiringSide, resolveMatchScoring(match, tournament), rules, winnerId, retiringId);
 }
@@ -58,7 +58,7 @@ export function retirementSetsFor(
  * 로직은 shared/rules/adminOps.ts(챗봇 record_match_result와 같은 함수)에 있다.
  */
 export function correctionResult(
-  match: Pick<Match, 'type' | 'stageId' | 'appliedScoringRules' | 'roundLabel' | 'bracketRound' | 'player1Id' | 'player2Id' | 'team1Id' | 'team2Id'>,
+  match: Pick<Match, 'type' | 'stageId' | 'divisionId' | 'appliedScoringRules' | 'roundLabel' | 'bracketRound' | 'player1Id' | 'player2Id' | 'team1Id' | 'team2Id'>,
   sets: readonly SetScore[],
   tournament: RulesTournament,
   original?: readonly SetScore[],
