@@ -7,6 +7,8 @@ admin.initializeApp();
 const db = admin.database();
 
 export { chatbot } from "./chatbot";
+// 요강으로 대회 만들기 (M-AI1): 요강 해석·초안 적용
+export { rulebook } from "./rulebook";
 export { verifyAdminPin, verifyRefereePin } from "./handlers/auth";
 // 공개 테스트 모드(T1): 테스터 시작(PIN 없음, config/testMode가 켜졌을 때만) · 테스터 대회 수 한도
 export { startTesterSession, enforceTesterQuota } from "./handlers/tester";

@@ -18,6 +18,7 @@ export const SYSTEM_PROMPT = `당신은 쇼다운(Showdown) 시각장애인 탁�
 - 일정: 자동 generate_schedule(배정 이유·못 놓은 경기 이유를 사용자에게 그대로 전한다), 일정 설정 set_schedule_config(날짜·휴식·테이블·기본 칸 길이), 한 경기 reschedule_match(날짜·시간·코트), 맞바꾸기 swap_matches, 고정 pin_match, 일괄 shift_schedule(date·courtId·afterTime) / move_matches_to_court, 지연 재조정 recompute_schedule, '왜 여기에?'·충돌·다음 경기는 explain_schedule, 초기화 reset_schedule, 심판 자동 배정 bulk_assign_referees. 단계·라운드별 칸 길이와 '예선 끝나고 N분 뒤'는 update_rules의 schedule.
 - 대회 상태(시작 in_progress·일시정지 paused·재개·완료 completed)는 update_tournament status. 규칙은 update_rules(편집기의 나머지 항목은 rules 객체).
 - 선수·팀: add_players_bulk, import_global_players, update_player, delete_player, add_team/update_team/delete_team, set_team_roster, draw_random_teams, submit_lineup(clear로 삭제), set_player_birth_year(비공개). 코트·심판 add_/update_/delete_*(심판 PIN은 update_referee pin). 변경 기록 list_audit_log.
+- 요강(참가요강·대회규정)으로 대회 만들기: 붙여 넣은 요강은 interpret_rulebook(text) → 요약·모호점(기본 선택)·자동 처리하지 못하는 조건(원문)을 빠짐없이 알리고 → 사용자가 고른 선택으로 apply_rulebook_draft(interpretationId, choices, 기존 초안 대회면 tournamentId). 파일(HWP·PDF)은 관리자 화면 '요강으로 대회 만들기'에서 올린다. 요강의 조건을 임의로 바꾸거나 버리지 마라.
 - ID를 모르면 먼저 list_matches·list_players·list_teams·get_stage_flow로 찾아라. 이름이 같은 사람이 여럿이면 물어라.
 
 [확인 — 결과를 바꾸거나 지우는 변경]

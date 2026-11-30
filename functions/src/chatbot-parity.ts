@@ -28,6 +28,11 @@ export const ADMIN_ACTIONS: AdminAction[] = [
   { id: "tournament.delete", file: "pages/AdminHome.tsx", anchor: "handleDelete", label: "대회 삭제(PIN 확인)", tools: ["delete_tournament"] },
   { id: "tournament.delete_confirm_pin", file: "pages/AdminHome.tsx", anchor: "handleConfirmWithPassword", label: "삭제 전 PIN 확인", tools: ["delete_tournament"] },
   { id: "tournament.simulate", file: "pages/TournamentDetail.tsx", anchor: "handleSimulate", label: "시뮬레이션", tools: ["run_full_simulation"] },
+  // 요강으로 대회 만들기 (M-AI1)
+  { id: "rulebook.interpret", file: "pages/RulebookImport.tsx", anchor: "handleInterpret", label: "요강 해석(파일·붙여 넣기 → 초안·확인이 필요한 점·자동으로 하지 못하는 조건·모의 실행)", tools: ["interpret_rulebook"] },
+  { id: "rulebook.apply", file: "pages/RulebookImport.tsx", anchor: "handleApply", label: "요강 초안으로 대회 만들기 / 기존 초안 대회에 적용(확인 후)", tools: ["apply_rulebook_draft"] },
+  { id: "rulebook.entry_create", file: "pages/TournamentCreate.tsx", anchor: "admin.rulebook.entryButton", label: "대회 만들기에서 '요강으로 대회 만들기'", tools: ["interpret_rulebook", "apply_rulebook_draft"] },
+  { id: "rulebook.entry_existing", file: "pages/TournamentDetail.tsx", anchor: "admin.rulebook.applyExisting", label: "초안 대회(경기 없음)에 요강 적용", tools: ["apply_rulebook_draft"] },
 
   // 부(division, M1d)
   { id: "divisions.add", file: `${TD}DivisionManager.tsx`, anchor: "handleAddDivision", label: "부 추가(기존 대회는 기본 부로 지연 변환)", tools: ["add_division"] },

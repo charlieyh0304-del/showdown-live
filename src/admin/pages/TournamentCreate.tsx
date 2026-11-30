@@ -1,5 +1,5 @@
 import { useState, useCallback, useReducer, useRef, useEffect, useMemo } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { useTournaments } from '@shared/hooks/useFirebase';
 import { WIZARD_PRESETS } from '@shared/constants/presets';
@@ -136,6 +136,12 @@ export default function TournamentCreate() {
   return (
     <div className="max-w-2xl mx-auto space-y-6" ref={stepRef} tabIndex={-1} style={{ outline: 'none' }}>
       <h1 className="text-3xl font-bold text-yellow-400 text-center">{t('admin.tournamentCreate.title')}</h1>
+      {state.step === WIZARD_STEP.basicInfo && (
+        <div className="card text-center space-y-2">
+          <Link to="/admin/tournament/new/rulebook" className="btn btn-accent inline-block">{t('admin.rulebook.entryButton')}</Link>
+          <p className="text-sm text-gray-400">{t('admin.rulebook.entryHint')}</p>
+        </div>
+      )}
       <StepIndicator currentStep={state.step} totalSteps={WIZARD_TOTAL_STEPS} labels={stepLabels} />
 
       {/* Step 1: 기본 정보 */}

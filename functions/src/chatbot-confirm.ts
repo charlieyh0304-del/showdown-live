@@ -20,6 +20,8 @@ import { durationOf, planMatchOutcome, planMatchResult, rescheduleTarget, schedu
 import { changePreview, generatePreview, loadScheduleData, planDelay, planGenerate, planShift, planSwap } from "./lib/schedule-ops";
 import { localDateTime } from "./shared/rules/scheduleEngine";
 import { filterRegistry, registryScopeOf } from "./shared/rules/testMode";
+import { applyRulebookPreview } from "./lib/rulebook-apply-plan";
+import { getterRulebookStore } from "./lib/rulebook-store";
 
 type Data = Record<string, unknown>;
 export type Getter = (path: string) => Promise<unknown>;
@@ -32,6 +34,7 @@ export const CONFIRMABLE_TOOLS: readonly string[] = [
   "move_group_member", "draw_random_teams", "submit_lineup", "delete_tournament", "delete_match", "delete_player",
   "delete_team", "delete_court", "delete_referee", "reset_schedule", "generate_schedule", "shift_schedule",
   "move_matches_to_court", "run_full_simulation", "remove_division", "swap_matches", "recompute_schedule",
+  "apply_rulebook_draft",
 ];
 
 export interface Confirmation {
@@ -82,6 +85,11 @@ export async function confirmationFor(name: string, input: Data, get: Getter): P
   const today = () => localDateTime(Date.now()).date;
 
   switch (name) {
+    case "apply_rulebook_draft": {
+      // 요강 초안 적용은 항상 확인 (새 대회 또는 기존 대회 구조 바꾸기). 초안이 틀리면 미리보기 없이 도구가 오류를 알린다
+      const preview = await applyRulebookPreview(input, null, getterRulebookStore(g_));
+      return preview ? { preview } : null;
+    }
     case "record_match_result": {
       const ms = await matches();
       const m = ms[mid];

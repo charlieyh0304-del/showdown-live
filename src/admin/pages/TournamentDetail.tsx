@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { useParams, useNavigate, Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { showWarning } from '@shared/utils/toast';
 import { showConfirm } from '@shared/utils/confirm';
@@ -420,6 +420,12 @@ export default function TournamentDetail() {
         <button className="btn btn-secondary" onClick={() => navigate('/admin')} aria-label={t('common.back')}>
           {t('common.back')}
         </button>
+        {/* 요강으로 설정하기 (M-AI1): 경기 없는 초안 대회만 */}
+        {tournament.status === 'draft' && matches.length === 0 && (
+          <div>
+            <Link to={`/admin/tournament/new/rulebook?target=${encodeURIComponent(tournament.id ?? id ?? '')}`} className="btn btn-accent inline-block">{t('admin.rulebook.applyExisting')}</Link>
+          </div>
+        )}
       </div>
 
       {tournament.status === 'draft' && (

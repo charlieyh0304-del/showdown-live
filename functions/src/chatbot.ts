@@ -1,5 +1,4 @@
 import { onRequest } from "firebase-functions/v2/https";
-import { defineSecret } from "firebase-functions/params";
 import * as logger from "firebase-functions/logger";
 import * as crypto from "crypto";
 import * as admin from "firebase-admin";
@@ -15,9 +14,9 @@ import { SYSTEM_PROMPT } from "./chatbot-prompt";
 import { consumeTesterChatQuota, TESTER_MODELS, type TesterContext } from "./chatbot-tester";
 import { kstDateKey, parseTestMode, type TestModeConfig } from "./shared/rules/testMode";
 import { db } from "./db-helpers";
+import { anthropicApiKey } from "./lib/anthropic-client";
 
 
-const anthropicApiKey = defineSecret("ANTHROPIC_API_KEY");
 
 const MAX_TOOL_LOOPS = 15;
 const CHATBOT_RATE_LIMIT = 20; // 분당 최대 요청 수

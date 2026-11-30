@@ -32,6 +32,9 @@ export const TESTER_PUBLIC_READ_TOOLS: ReadonlySet<string> = new Set([
   "get_tournament_rankings", "explain_schedule", "list_divisions", "get_stage_flow", "list_courts", "list_referees",
 ]);
 
+/** 대회와 상관없이 테스터도 쓸 수 있는 도구 (요강 해석: 쓰지 않고 초안만 만든다. 하루 한도는 챗봇 요청으로 센다) */
+export const TESTER_OPEN_TOOLS: ReadonlySet<string> = new Set(["interpret_rulebook"]);
+
 /** 테스트 중 테스터에게 잠긴 전역 도구 */
 export const TESTER_LOCKED_TOOLS: ReadonlySet<string> = new Set(["set_sample_names"]);
 
@@ -74,7 +77,9 @@ export async function testerToolGate(name: string, input: Data, uid: string, get
   if (Object.keys(input).some(isOwnershipKey)) return deny("tester_ownership_field", TESTER_MESSAGES.ownershipField);
   const tid = str(input.tournamentId);
 
-  if (TESTER_CREATE_TOOLS.has(name)) {
+  if (TESTER_OPEN_TOOLS.has(name)) return { ok: true };
+  // 요강 초안 적용: 대회 ID가 없으면 새 대회(대회 수 한도), 있으면 아래에서 내 대회인지 본다
+  if (TESTER_CREATE_TOOLS.has(name) || (name === "apply_rulebook_draft" && !tid)) {
     const owned = countOwnedTournaments((await get("tournaments")) as Record<string, object> | null, uid);
     return owned >= ctx.maxTournaments ? deny("tester_quota", TESTER_MESSAGES.quota(ctx.maxTournaments)) : { ok: true };
   }

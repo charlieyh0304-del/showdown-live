@@ -203,6 +203,15 @@ describe("server-only nodes", () => {
     expect(on.set("chatbotUsage/2026-12-01/users/anonA", 0, testerA)).toBe(false);
     expect(on.canRead("chatbotUsage", admin)).toBe(false);
   });
+  it("rule library (rulebook interpretations, M-AI1) is server-only: no admin or tester read/write", () => {
+    expect(rules.ruleLibrary).toEqual({ ".read": false, ".write": false });
+    for (const who of [admin, testerA, anon]) {
+      expect(on.canRead("ruleLibrary/interpretations", who)).toBe(false);
+      expect(on.canRead("ruleLibrary/pending/p1", who)).toBe(false);
+      expect(on.set("ruleLibrary/interpretations/x", { draft: {} }, who)).toBe(false);
+      expect(on.set("ruleLibrary/pending/p1", { uid: "anonA" }, who)).toBe(false);
+    }
+  });
   it("tournaments are indexed by ownerUid (quota trigger query)", () => {
     expect(rules.tournaments[".indexOn"]).toEqual(["ownerUid", "isTest"]);
   });

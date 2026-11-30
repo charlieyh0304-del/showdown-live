@@ -3,6 +3,7 @@ import AdminLayout from './components/AdminLayout';
 import { SectionErrorBoundary } from '@shared/components/ErrorBoundary';
 import AdminHome from './pages/AdminHome';
 import TournamentCreate from './pages/TournamentCreate';
+import RulebookImport from './pages/RulebookImport';
 import TournamentDetail from './pages/TournamentDetail';
 import PlayerManagement from './pages/PlayerManagement';
 import RefereeManagement from './pages/RefereeManagement';
@@ -15,6 +16,7 @@ export default function AdminRoutes() {
       <Routes>
         <Route path="/" element={<SectionErrorBoundary><AdminHome /></SectionErrorBoundary>} />
         <Route path="/tournament/new" element={<SectionErrorBoundary><TournamentCreate /></SectionErrorBoundary>} />
+        <Route path="/tournament/new/rulebook" element={<SectionErrorBoundary><RulebookImport /></SectionErrorBoundary>} />
         <Route path="/tournament/:id" element={<SectionErrorBoundary><TournamentDetail /></SectionErrorBoundary>} />
         <Route path="/players" element={<SectionErrorBoundary><PlayerManagement /></SectionErrorBoundary>} />
         <Route path="/referees" element={<SectionErrorBoundary><RefereeManagement /></SectionErrorBoundary>} />

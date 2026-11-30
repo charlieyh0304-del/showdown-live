@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach } from "vitest";
 import { applyConfirmed, cancelConfirmed, dispatchTool, type DispatchDeps } from "./chatbot-dispatch";
 import { CONFIRMABLE_TOOLS, confirmationFor } from "./chatbot-confirm";
 import { CONFIRM_TTL_MS, type AuditEntry, type ConfirmRecord } from "./chatbot-safety";
+import { EOULLIM_2023_DRAFT } from "./testing/rulebook-fixtures";
 
 type Data = Record<string, unknown>;
 const win = (w: 1 | 2) => (w === 1 ? [{ player1Score: 11, player2Score: 5 }, { player1Score: 11, player2Score: 7 }] : [{ player1Score: 5, player2Score: 11 }, { player1Score: 7, player2Score: 11 }]);
@@ -232,7 +233,10 @@ describe("confirmationFor policy: every confirmable tool (table)", () => {
     ((d.matches as Data).t as Data).h1 = { type: "individual", status: "pending", player1Id: "a", player2Id: "e", player1Name: "A", player2Name: "E", scheduledDate: "2026-12-01", scheduledTime: "11:40", courtId: "c2" };
     return d;
   };
+  // 요강 해석 대기 기록 (M-AI1)
+  const withRulebook = (): Data => ({ ...full(), ruleLibrary: { pending: { rb1: { uid: "u1", textHash: "h", keyPhrases: [], draft: EOULLIM_2023_DRAFT, model: "m", createdAt: 1 } } } });
   const rows: Row[] = [
+    { tool: "apply_rulebook_draft", needs: { interpretationId: "rb1" }, tree: withRulebook, contains: "새 대회 \"2023년 전국 어울림 쇼다운대회\"", none: { interpretationId: "nope" }, noneTree: withRulebook },
     { tool: "record_match_result", needs: correction, contains: "결과 정정", none: { ...correction, reason: "" } },
     { tool: "record_match_outcome", needs: { tournamentId: "t", matchId: "f1", kind: "forfeit", reason: "불참", winnerName: "A" }, contains: "부전승", none: { tournamentId: "t", matchId: "nope", kind: "forfeit", reason: "x" } },
     { tool: "update_match", needs: { tournamentId: "t", matchId: "s1", status: "pending" }, none: { tournamentId: "t", matchId: "s1", refereeId: "r1" } },

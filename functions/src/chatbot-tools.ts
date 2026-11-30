@@ -29,6 +29,10 @@ import {
 import { CONFIRMABLE_TOOLS } from "./chatbot-confirm";
 import { DIVISION_REQUIRED_TOOLS, DIVISION_TOOLS } from "./chatbot-divisions";
 import { addDivisionTool, listDivisionsTool, removeDivisionTool, setDivisionEntriesTool, updateDivisionTool } from "./handlers/divisions";
+import { applyRulebookDraft, interpretRulebookTool } from "./handlers/rulebook";
+import { anthropicApiKey, anthropicRulebookClient, rulebookModelsFor } from "./lib/anthropic-client";
+import { firebaseRulebookStore } from "./lib/rulebook-store";
+import { currentActor } from "./lib/actor";
 import { defineStageFlow, drawGroupsTool, generateNextStage, getStageFlow, overrideFlowSlot, setFinalPlace, setStageSeeds } from "./handlers/stage-flow";
 
 // ===== Tool Definitions for Claude =====
@@ -1099,6 +1103,31 @@ export const TOOL_DEFINITIONS: Tool[] = [
     description: "최근 변경 기록(챗봇으로 바꾼 것: 언제, 어떤 도구, 무엇을, 결과). tournamentId 없으면 대회 밖(코트·심판 등) 기록. limit 기본 20.",
     input_schema: { type: "object" as const, properties: { tournamentId: { type: "string" }, limit: { type: "number" } } },
   },
+  // ===== 요강 해석기 (M-AI1) =====
+  {
+    name: "interpret_rulebook",
+    description: "대회 요강(참가요강·대회규정) 글자를 해석해 대회 설정 초안(부·단계 흐름·경기 규칙·팀 구성·일정)을 만든다. 쉬운 말 요약, 모호점(기본 선택), 앱으로 자동 처리하지 못하는 조건(원문), 모의 실행 결과를 돌려준다. 쓰지 않는다. 파일(HWP·PDF 등)은 관리자 화면 '요강으로 대회 만들기'에서 올리고, 거기서 만든 interpretationId로 요약을 볼 수 있다. 결과의 모호점과 자동 처리하지 못하는 조건은 빠짐없이 사용자에게 알려라.",
+    input_schema: {
+      type: "object" as const,
+      properties: {
+        text: { type: "string", description: "요강 글자 (사용자가 붙여 넣은 그대로)" },
+        interpretationId: { type: "string", description: "화면에서 이미 해석한 초안 ID (요약만)" },
+      },
+    },
+  },
+  {
+    name: "apply_rulebook_draft",
+    description: "interpret_rulebook으로 만든 초안을 적용한다: tournamentId가 없으면 새 대회를 만들고, 있으면 초안 상태·경기 없는 그 대회의 구조를 바꾼다. 항상 미리보기·확인을 거친다. choices는 모호점 id → 고른 선택지 id (없으면 기본 선택).",
+    input_schema: {
+      type: "object" as const,
+      properties: {
+        interpretationId: { type: "string" },
+        choices: { type: "object", description: "{모호점 id: 선택지 id}" },
+        tournamentId: { type: "string", description: "기존 초안 대회에 적용할 때만" },
+      },
+      required: ["interpretationId"],
+    },
+  },
 ];
 
 // 미리보기·확인을 거칠 수 있는 도구에 confirmToken 인자를 붙인다 (chatbot-dispatch.ts가 검사한다)
@@ -1342,6 +1371,17 @@ export async function executeTool(
       case "draw_random_teams": return await drawRandomTeams(input);
       case "set_sample_names": return await setSampleNames(input);
       case "list_audit_log": return await listAuditLog(input);
+
+      // ===== 요강 해석기 (M-AI1) =====
+      case "interpret_rulebook": {
+        const actor = currentActor();
+        const { models, effort } = rulebookModelsFor(actor?.tester === true);
+        return await interpretRulebookTool(input, {
+          client: anthropicRulebookClient(anthropicApiKey.value()), models, effort, store: firebaseRulebookStore(), now: () => Date.now(), uid: actor?.uid ?? null,
+        });
+      }
+      case "apply_rulebook_draft":
+        return JSON.stringify(await applyRulebookDraft(input, { uid: currentActor()?.uid ?? null }));
 
       // ===== 부 (M1d) =====
       case "list_divisions": return await listDivisionsTool(input);
