@@ -3,6 +3,8 @@ import { useTranslation } from 'react-i18next';
 import { usePlayers } from '@shared/hooks/useFirebase';
 import { showConfirm } from '@shared/utils/confirm';
 import type { Player } from '@shared/types';
+import { useAuth } from '@shared/hooks/useAuth';
+import TesterLockedNotice from '../components/TesterLockedNotice';
 
 interface PlayerForm {
   name: string;
@@ -14,7 +16,15 @@ interface PlayerForm {
 const EMPTY_FORM: PlayerForm = { name: '', club: '', class: '', gender: '' };
 const CLASS_OPTIONS = ['', 'B1', 'B2', 'B3'];
 
+/** 공개 테스트(T1): 테스터는 전체 선수 명부를 바꿀 수 없다(DB 규칙) — 대회 참가자 탭에서 추가한다 */
 export default function PlayerManagement() {
+  const { t } = useTranslation();
+  const { isTester } = useAuth();
+  if (isTester) return <TesterLockedNotice title={t('admin.players.title')} reason={t('common.testMode.playersLocked')} />;
+  return <PlayerManagementFull />;
+}
+
+function PlayerManagementFull() {
   const { t } = useTranslation();
   const { players, loading, addPlayer, updatePlayer, deletePlayer } = usePlayers();
   const [modalMode, setModalMode] = useState<'add' | 'edit' | null>(null);

@@ -169,7 +169,9 @@ describe('line-up secrecy (M0h)', () => {
     expect(node).toBeDefined();
     expect(node['.read']).toBeUndefined();
     const m = node.$tournamentId.$matchId;
-    expect(m['.read']).toBe("auth.token.role === 'admin' || auth.token.role === 'referee'");
+    // 관리자·심판 + 공개 테스트 중 그 대회 주인 테스터·그 테스터의 심판(T1, functions/src/database-rules.test.ts가 평가로 확인)
+    expect(m['.read']).toMatch(/^auth\.token\.role === 'admin' \|\| auth\.token\.role === 'referee' \|\| /);
+    expect(m['.read']).not.toContain('true ||');
     expect(m['.write']).toContain("lineupRevealedAt').exists()");
     expect(m['.write']).toContain("auth.token.role === 'admin' || auth.token.role === 'referee'");
     // 상위 노드에 읽기 허용이 없어야 한다 (규칙은 아래로 상속된다)

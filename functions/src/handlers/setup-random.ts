@@ -4,6 +4,8 @@
  * - 시드 분산 + 성별 균등 배분 + 조별 편성 지원
  */
 import { db } from "../db-helpers";
+import { currentTesterScope, ownerStampForTournament } from "../lib/actor";
+import { registryScopeOf } from "../shared/rules/testMode";
 import { drawTeams } from "../shared/rules/teamDraw";
 import { makeSeed } from "../shared/rules/rng";
 
@@ -29,8 +31,9 @@ export async function setupRandomTeamLeague(input: Record<string, unknown>): Pro
   // 동일 이름 대회 중복 방지
   const rtExisting = await db.ref("tournaments").once("value");
   if (rtExisting.exists()) {
-    for (const [eid, ev] of Object.entries(rtExisting.val() as Record<string, { name?: string }>)) {
-      if (ev.name === input.name) {
+    const scope = currentTesterScope(); // 같은 범위(테스터: 자기 대회, 그 밖: 실제 대회) 안에서만
+    for (const [eid, ev] of Object.entries(rtExisting.val() as Record<string, { name?: string; ownerUid?: unknown; isTest?: unknown }>)) {
+      if (ev.name === input.name && registryScopeOf(ev) === scope) {
         return JSON.stringify({ error: `"${input.name}" 대회가 이미 존재합니다 (ID: ${eid}).` });
       }
     }
@@ -67,6 +70,7 @@ export async function setupRandomTeamLeague(input: Record<string, unknown>): Pro
     teamMatchSettings: { winScore: rtWinScore, setsToWin: 1, minLead: 2 },
     teamRules: { teamSize: rtTeamSize, rotationEnabled: false },
     qualifyingConfig: rtGroupCount > 1 ? { format: "group_round_robin", groupCount: rtGroupCount } : undefined,
+    ...ownerStampForTournament(),
     createdAt: now, updatedAt: now,
   });
 

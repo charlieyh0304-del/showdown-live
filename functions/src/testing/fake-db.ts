@@ -1,6 +1,6 @@
 /**
  * 테스트용 메모리 RTDB (db-helpers의 db 대신). ref(path).once/set/update/remove/push, orderByKey().limitToLast(n).once,
- * 루트 다중 경로 update만 흉내 낸다. 테스트에서:
+ * orderByChild(k).equalTo(v).once, 루트 다중 경로 update만 흉내 낸다. 테스트에서:
  *   vi.mock("../db-helpers", async () => ({ db: (await import("../testing/fake-db")).fakeDb.db }));
  */
 type Tree = Record<string, unknown>;
@@ -49,6 +49,7 @@ export interface FakeRef {
   update(u: Record<string, unknown>): Promise<void>;
   push(v?: unknown): FakeRef;
   orderByKey(): { limitToLast(n: number): { once(): Promise<Snap> } };
+  orderByChild(k: string): { equalTo(v: unknown): { once(): Promise<Snap> } };
 }
 
 function ref(p = ""): FakeRef {
@@ -72,6 +73,16 @@ function ref(p = ""): FakeRef {
           const v = getAt(p);
           if (!v || typeof v !== "object") return snap(null);
           return snap(Object.fromEntries(Object.entries(v as Tree).sort(([a], [b]) => (a < b ? -1 : 1)).slice(-n)));
+        },
+      }),
+    }),
+    orderByChild: (k: string) => ({
+      equalTo: (want: unknown) => ({
+        once: async () => {
+          const v = getAt(p);
+          if (!v || typeof v !== "object") return snap(null);
+          const hit = Object.entries(v as Tree).filter(([, c]) => ((c && typeof c === "object" ? (c as Tree)[k] : undefined) ?? null) === want);
+          return snap(hit.length ? Object.fromEntries(hit) : null);
         },
       }),
     }),

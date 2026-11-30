@@ -6,19 +6,22 @@ import { cleanRosterEntry, staffOf } from "../shared/rules/teamComposition";
 import { rosterForLegacyMembers } from "../lib/team-ops";
 import { divisionScope } from "../lib/division-scope";
 import { hasDivisionNodes, listDivisions, planSetEntries } from "../shared/rules/divisions";
+import { currentTesterScope, ownerStampForRegistry, stripOwnershipForTester } from "../lib/actor";
+import { filterRegistry, inRegistryScope, registryScopeOf } from "../shared/rules/testMode";
 
 // ===== Courts =====
 export async function addCourt(name: string, location?: string): Promise<string> {
   const existing = await db.ref("courts").once("value");
   if (existing.exists()) {
-    for (const [cid, cv] of Object.entries(existing.val() as Record<string, { name: string }>)) {
-      if (cv.name === name) {
+    // 같은 이름 재사용은 같은 명부 범위(테스터: 자기 코트, 그 밖: 실제 코트) 안에서만
+    for (const [cid, cv] of Object.entries(existing.val() as Record<string, { name: string; ownerUid?: unknown; isTest?: unknown }>)) {
+      if (cv.name === name && inRegistryScope(cv, currentTesterScope())) {
         return JSON.stringify({ success: true, courtId: cid, message: `코트 "${name}"은(는) 이미 등록되어 있습니다. (기존 ID: ${cid})`, existing: true });
       }
     }
   }
   const newRef = db.ref("courts").push();
-  await newRef.set({ name, location: location || "", assignedReferees: [], createdAt: Date.now() });
+  await newRef.set({ name, location: location || "", assignedReferees: [], ...ownerStampForRegistry(), createdAt: Date.now() });
   return JSON.stringify({ success: true, courtId: newRef.key, message: `코트 "${name}" 추가 완료` });
 }
 
@@ -28,7 +31,7 @@ export async function deleteCourt(cid: string): Promise<string> {
 }
 
 export async function updateCourt(cid: string, fields: Record<string, unknown>): Promise<string> {
-  await db.ref(`courts/${cid}`).update(fields);
+  await db.ref(`courts/${cid}`).update(stripOwnershipForTester(fields));
   return JSON.stringify({ success: true, message: "코트 정보 수정 완료" });
 }
 
@@ -36,8 +39,8 @@ export async function updateCourt(cid: string, fields: Record<string, unknown>):
 export async function addReferee(name: string, role?: string, pin?: string): Promise<string> {
   const existing = await db.ref("referees").once("value");
   if (existing.exists()) {
-    for (const [rid, rv] of Object.entries(existing.val() as Record<string, { name: string }>)) {
-      if (rv.name === name) {
+    for (const [rid, rv] of Object.entries(existing.val() as Record<string, { name: string; ownerUid?: unknown; isTest?: unknown }>)) {
+      if (rv.name === name && inRegistryScope(rv, currentTesterScope())) {
         return JSON.stringify({ success: true, refereeId: rid, message: `심판 "${name}"은(는) 이미 등록되어 있습니다. (기존 ID: ${rid})`, existing: true });
       }
     }
@@ -50,7 +53,7 @@ export async function addReferee(name: string, role?: string, pin?: string): Pro
     pinHashed = await hashPinPBKDF2(pin, salt);
   }
   const newRef = db.ref("referees").push();
-  const data: Record<string, unknown> = { name, role: role || "main", createdAt: Date.now() };
+  const data: Record<string, unknown> = { name, role: role || "main", ...ownerStampForRegistry(), createdAt: Date.now() };
   if (pinHashed) data.pin = pinHashed;
   await newRef.set(data);
   return JSON.stringify({ success: true, refereeId: newRef.key, message: `심판 "${name}" 추가 완료${pinHashed ? " (PIN 설정됨)" : ""}` });
@@ -62,7 +65,7 @@ export async function deleteReferee(rid: string): Promise<string> {
 }
 
 export async function updateReferee(rid: string, fields: Record<string, unknown>): Promise<string> {
-  const data: Record<string, unknown> = { ...fields };
+  const data: Record<string, unknown> = { ...stripOwnershipForTester(fields) };
   // PIN은 관리자 화면처럼 PBKDF2(salt:hash)로만 저장한다 (평문 저장 금지)
   if ("pin" in data) {
     const pin = data.pin;
@@ -80,10 +83,11 @@ export async function updateReferee(rid: string, fields: Record<string, unknown>
 export async function bulkAssignReferees(btid: string): Promise<string> {
   const mSnap = await db.ref(`matches/${btid}`).once("value");
   const rSnap = await db.ref("referees").once("value");
+  const tSnap = await db.ref(`tournaments/${btid}`).once("value");
   if (!mSnap.exists()) return JSON.stringify({ error: "경기가 없습니다." });
-  if (!rSnap.exists()) return JSON.stringify({ error: "심판이 없습니다." });
-
-  const refList = Object.entries(rSnap.val() as Record<string, { name: string }>);
+  // 대회의 명부 범위 안 심판만 (테스트 대회 = 그 테스터의 심판, 실제 대회 = 실제 심판)
+  const refList = Object.entries(filterRegistry(rSnap.exists() ? rSnap.val() as Record<string, { name: string }> : {}, registryScopeOf(tSnap.val())));
+  if (refList.length === 0) return JSON.stringify({ error: "심판이 없습니다." });
   const bulkR: Record<string, unknown> = {};
   let rIdx = 0;
   let cnt = 0;

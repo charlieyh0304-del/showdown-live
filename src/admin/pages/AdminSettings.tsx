@@ -8,6 +8,7 @@ import { showConfirm } from '@shared/utils/confirm';
 import { useAuth } from '@shared/hooks/useAuth';
 import { formatDate } from '@shared/utils/locale';
 import type { Admin } from '@shared/types';
+import TesterLockedNotice from '../components/TesterLockedNotice';
 
 const SAMPLE_STORAGE_KEY = 'showdown_sample_names';
 
@@ -34,7 +35,15 @@ export function getSampleNames(): SampleNames {
   return loadSampleNames();
 }
 
+/** 공개 테스트(T1): 테스터는 관리자 PIN·관리자 관리·예시 이름(전역 설정)을 바꿀 수 없다(DB 규칙도 막는다) */
 export default function AdminSettings() {
+  const { t } = useTranslation();
+  const { isTester } = useAuth();
+  if (isTester) return <TesterLockedNotice title={t('admin.settings.title')} reason={t('common.testMode.settingsLocked')} />;
+  return <AdminSettingsFull />;
+}
+
+function AdminSettingsFull() {
   const { t } = useTranslation();
   const { session } = useAuth();
   const [admins, setAdmins] = useState<(Admin & { id: string })[]>([]);

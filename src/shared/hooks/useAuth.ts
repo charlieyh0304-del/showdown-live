@@ -1,10 +1,11 @@
 import { useState, useEffect, useCallback } from 'react';
 import { ref, get } from 'firebase/database';
-import { signInWithCustomToken, signOut } from 'firebase/auth';
+import { signInAnonymously, signInWithCustomToken, signOut } from 'firebase/auth';
 import { database, auth, authReady } from '../config/firebase';
 import type { AuthSession } from '../types';
+import { AUTH_SESSION_KEY } from '../utils/testerSession';
 
-const AUTH_KEY = 'showdown_auth';
+const AUTH_KEY = AUTH_SESSION_KEY;
 const LOGIN_TIMEOUT_MS = 15000;
 
 // 서버 사이드 PIN 검증 엔드포인트 (functions/src/handlers/auth.ts)
@@ -13,6 +14,10 @@ const PROJECT_ID = import.meta.env.VITE_FIREBASE_PROJECT_ID || 'showdown-b5cc7';
 const FUNCTIONS_BASE = `https://us-central1-${PROJECT_ID}.cloudfunctions.net`;
 const VERIFY_ADMIN_URL = `${FUNCTIONS_BASE}/verifyAdminPin`;
 const VERIFY_REFEREE_URL = `${FUNCTIONS_BASE}/verifyRefereePin`;
+// 공개 테스트 시작 (T1, functions/src/handlers/tester.ts) — 익명 로그인 토큰에 role 'tester'를 받는다
+const START_TESTER_URL = `${FUNCTIONS_BASE}/startTesterSession`;
+
+export type StartTestingResult = { ok: true } | { ok: false; code: string; message: string };
 
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   return Promise.race([
@@ -23,10 +28,10 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   ]);
 }
 
-async function postJson(url: string, body: unknown): Promise<{ ok: boolean; status: number; data: Record<string, unknown> }> {
+async function postJson(url: string, body: unknown, idToken?: string): Promise<{ ok: boolean; status: number; data: Record<string, unknown> }> {
   const res = await fetch(url, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}) },
     body: JSON.stringify(body),
   });
   let data: Record<string, unknown> = {};
@@ -102,17 +107,47 @@ export function useAuth() {
     }(), LOGIN_TIMEOUT_MS);
   }, [saveSession]);
 
+  // 공개 테스트 시작(T1): 지금 익명 로그인 사용자에게 테스터 권한을 받는다. PIN 없음.
+  // 관리자·심판 토큰으로 로그인된 브라우저면 익명으로 다시 로그인한 뒤 한 번 더 시도한다.
+  const startTesting = useCallback(async (): Promise<StartTestingResult> => {
+    return withTimeout((async (): Promise<StartTestingResult> => {
+      await authReady.catch(() => {});
+      const call = async () => {
+        const user = auth.currentUser;
+        if (!user) return { ok: false, status: 401, data: { code: 'unauthenticated' } as Record<string, unknown> };
+        return postJson(START_TESTER_URL, {}, await user.getIdToken());
+      };
+      let r = await call();
+      if (!r.ok && (r.data.code === 'not_anonymous' || r.data.code === 'unauthenticated')) {
+        try { await signOut(auth); } catch { /* 이미 로그아웃 */ }
+        await signInAnonymously(auth);
+        r = await call();
+      }
+      if (!r.ok) return { ok: false, code: String(r.data.code ?? r.status), message: String(r.data.error ?? '') };
+      const user = auth.currentUser;
+      if (!user) return { ok: false, code: 'unauthenticated', message: '' };
+      await user.getIdToken(true); // 새 claim(role: tester)이 든 토큰으로 바꾼다
+      saveSession({ mode: 'admin', tester: true, testerUid: user.uid, authenticatedAt: Date.now() });
+      return { ok: true };
+    })(), LOGIN_TIMEOUT_MS);
+  }, [saveSession]);
+
   const logout = useCallback(async () => {
+    // 테스터는 익명 로그인을 그대로 둔다: 로그아웃해도 다시 '테스트 시작'하면 같은 uid로 내 대회를 이어 관리한다
+    if (session?.tester) { saveSession(null); return; }
     saveSession(null);
     try {
       await signOut(auth);
     } catch { /* 오프라인 등 실패 시 무시 — 세션은 이미 정리됨 */ }
-  }, [saveSession]);
+  }, [saveSession, session?.tester]);
 
   const isAdmin = session?.mode === 'admin';
   const isReferee = session?.mode === 'referee';
+  /** 공개 테스트 테스터 (isAdmin도 true — 관리자 화면을 쓰되 자기 대회만) */
+  const isTester = isAdmin && session?.tester === true;
+  const testerUid = isTester ? (session?.testerUid ?? auth.currentUser?.uid ?? null) : null;
 
-  return { session, isAdmin, isReferee, loginAdmin, loginReferee, logout };
+  return { session, isAdmin, isReferee, isTester, testerUid, loginAdmin, loginReferee, startTesting, logout };
 }
 
 // 관리자 PIN 설정 여부 확인 (config/adminExists 플래그)

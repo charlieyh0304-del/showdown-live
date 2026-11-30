@@ -1,8 +1,9 @@
 /* eslint-disable react-hooks/set-state-in-effect, react-hooks/refs */
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
-import { ref, onValue, set, push, remove, update, get, runTransaction, query, limitToLast, type DataSnapshot, type Query } from 'firebase/database';
+import { ref, onValue, set, push, remove, update, get, runTransaction, query, limitToLast, orderByChild, equalTo, type DataSnapshot, type Query } from 'firebase/database';
 import { database, authReady } from '../config/firebase';
 import { queueUpdate } from '../utils/offlineQueue';
+import { clientRegistryStamp, clientTournamentStamp } from '../utils/testerSession';
 import type { Player, Referee, Court, Tournament, Match, MatchUpdate, Team, ScheduleSlot, Notification } from '../types';
 import {
   stripUndefined,
@@ -316,7 +317,8 @@ export function useReferees() {
     const { authReady } = await import('@shared/config/firebase');
     await authReady;
     const newRef = push(ref(database, 'referees'));
-    await set(newRef, { ...referee, createdAt: Date.now() });
+    // 공개 테스트 테스터면 주인 표시 (T1, DB 규칙이 요구)
+    await set(newRef, { ...referee, ...clientRegistryStamp(), createdAt: Date.now() });
     return newRef.key;
   }, []);
 
@@ -353,7 +355,7 @@ export function useCourts() {
 
   const addCourt = useCallback(async (court: Omit<Court, 'id' | 'createdAt'>) => {
     const newRef = push(ref(database, 'courts'));
-    await set(newRef, { ...court, createdAt: Date.now() });
+    await set(newRef, { ...court, ...clientRegistryStamp(), createdAt: Date.now() });
     return newRef.key;
   }, []);
 
@@ -369,7 +371,11 @@ export function useCourts() {
 }
 
 // ===== 대회 =====
-/** @param limit 최근 N개만 구독 (기본: 전체). 관중/심판 모드에서는 20 권장. */
+/**
+ * @param limit 최근 N개만 구독 (기본: 전체). 관중/심판 모드에서는 20 권장.
+ * limit이 있으면 실제 대회와 공개 테스트 대회(isTest, T1)를 따로 최근 N개씩 받는다 —
+ * 테스터가 대회를 많이 만들어도 실제 대회가 목록에서 밀려나지 않는다(규칙의 .indexOn isTest).
+ */
 export function useTournaments(limit?: number) {
   const [tournaments, setTournaments] = useState<Tournament[]>([]);
   const [loading, setLoading] = useState(true);
@@ -377,26 +383,33 @@ export function useTournaments(limit?: number) {
   useEffect(() => {
     let isMounted = true;
     const path = 'tournaments';
-    const handleSnap = (snap: DataSnapshot) => {
+    const parts: Record<string, Record<string, unknown> | null | undefined> = limit ? { real: undefined, test: undefined } : { all: undefined };
+    const handleSnap = (part: string) => (snap: DataSnapshot) => {
       if (!isMounted) return;
-      const data = snap.val();
-      setTournaments(data ? Object.entries(data).map(([id, t]) => {
+      parts[part] = snap.val() ?? null;
+      if (Object.values(parts).some(v => v === undefined)) return; // 모든 조회가 처음 도착할 때까지 로딩
+      const merged: Record<string, unknown> = Object.assign({}, ...Object.values(parts).map(v => v ?? {}));
+      setTournaments(Object.entries(merged).map(([id, t]) => {
         const tournament = t as Record<string, unknown>;
         normalizeTournamentArrays(tournament);
         return { id, ...(tournament as unknown as Omit<Tournament, 'id'>) };
-      }).sort((a, b) => b.createdAt - a.createdAt) : []);
+      }).sort((a, b) => b.createdAt - a.createdAt));
       setLoading(false);
     };
-    const unsub = limit
-      ? subscribeToQuery(`${path}:last${limit}`, query(ref(database, path), limitToLast(limit)), handleSnap)
-      : subscribeToPath(path, handleSnap);
-    return () => { isMounted = false; unsub(); };
+    const unsubs = limit
+      ? [
+        subscribeToQuery(`${path}:real:last${limit}`, query(ref(database, path), orderByChild('isTest'), equalTo(null), limitToLast(limit)), handleSnap('real')),
+        subscribeToQuery(`${path}:test:last${limit}`, query(ref(database, path), orderByChild('isTest'), equalTo(true), limitToLast(limit)), handleSnap('test')),
+      ]
+      : [subscribeToPath(path, handleSnap('all'))];
+    return () => { isMounted = false; unsubs.forEach(u => u()); };
   }, [limit]);
 
   const addTournament = useCallback(async (tournament: Omit<Tournament, 'id' | 'createdAt' | 'updatedAt'>) => {
     const newRef = push(ref(database, 'tournaments'));
     const now = Date.now();
-    await set(newRef, { ...tournament, createdAt: now, updatedAt: now });
+    // 만든 사람 표시(ownerUid, 테스터는 isTest도 — T1 DB 규칙이 테스터에게 요구한다)
+    await set(newRef, { ...tournament, ...clientTournamentStamp(), createdAt: now, updatedAt: now });
     return newRef.key;
   }, []);
 

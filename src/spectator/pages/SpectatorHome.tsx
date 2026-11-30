@@ -3,6 +3,8 @@ import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { useTournaments, useMatches } from '@shared/hooks/useFirebase';
 import type { Tournament } from '@shared/types';
+import { TestBadge } from '@shared/components/TestModeBanner';
+import { isTestItem } from '@shared/rules/testMode';
 import { groupTournaments, tournamentDateRange, tournamentPhase, tournamentVenue, type TournamentPhase } from '../utils/tournamentList';
 
 const PHASE_COLOR: Record<TournamentPhase, string> = { live: '#15803d', upcoming: '#2563eb', finished: '#4b5563' };
@@ -32,7 +34,11 @@ export function TournamentListItem({ tournament: tour }: TournamentListItemProps
         style={{ display: 'block', textDecoration: 'none', color: 'inherit', border: '2px solid #374151' }}
       >
         <span style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.5rem', flexWrap: 'wrap' }}>
-          <span style={{ fontSize: '1.375rem', fontWeight: 'bold', color: 'var(--color-primary)' }}>{tour.name}</span>
+          <span style={{ fontSize: '1.375rem', fontWeight: 'bold', color: 'var(--color-primary)' }}>
+            {tour.name}
+            {/* 공개 테스트 대회 표시 (T1) */}
+            {isTestItem(tour) && <> <TestBadge t={t} /></>}
+          </span>
           <span style={{ padding: '0.15rem 0.6rem', borderRadius: '9999px', fontSize: '0.875rem', fontWeight: 'bold', backgroundColor: PHASE_COLOR[phase], color: '#fff', whiteSpace: 'nowrap' }}>
             <span className="sr-only">, </span>{statusLabel}
           </span>

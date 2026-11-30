@@ -19,6 +19,7 @@ import { dryRunAdvancement, impactText, matchLabel, setsText, winnerName } from 
 import { durationOf, planMatchOutcome, planMatchResult, rescheduleTarget, scheduleIssueText } from "./lib/admin-plan";
 import { changePreview, generatePreview, loadScheduleData, planDelay, planGenerate, planShift, planSwap } from "./lib/schedule-ops";
 import { localDateTime } from "./shared/rules/scheduleEngine";
+import { filterRegistry, registryScopeOf } from "./shared/rules/testMode";
 
 type Data = Record<string, unknown>;
 export type Getter = (path: string) => Promise<unknown>;
@@ -181,7 +182,7 @@ export async function confirmationFor(name: string, input: Data, get: Getter): P
       const ms = await matches();
       const m = ms[mid];
       if (!m) return null;
-      const target = rescheduleTarget(m, input, asMap(await g("courts")));
+      const target = rescheduleTarget(m, input, filterRegistry(asMap(await g("courts")), registryScopeOf(await tour())));
       if ("error" in target) return null;
       const issues = manualScheduleIssues(mid, { date: target.scheduledDate ?? "", time: target.scheduledTime ?? "", courtId: target.courtId }, Object.entries(ms).map(([id, x]) => ({ ...x, id })), await tour(), durationOf(input), teamMemberMap(asMap(await g(`teams/${tid}`))));
       if (issues.some(i => i.kind === "same_time")) return null; // 도구가 막는다

@@ -2,6 +2,8 @@
  * 풀 토너먼트 생성 핸들러 (개인전/팀전, 풀리그/조별리그)
  */
 import { db, asString, asNumber, asBoolean } from "../db-helpers";
+import { currentTesterScope, ownerStampForTournament } from "../lib/actor";
+import { registryScopeOf } from "../shared/rules/testMode";
 import { buildSetupRules } from "../lib/setup-rules";
 import { planStaff, teamMemberInputs, type RosterPlayerInput, type StaffInput } from "../lib/team-ops";
 import { teamRosterWrite } from "../shared/rules/teamComposition";
@@ -62,8 +64,9 @@ export async function setupFullTournament(input: Record<string, unknown>): Promi
   // 동일 이름 대회 중복 방지
   const ftExisting = await db.ref("tournaments").once("value");
   if (ftExisting.exists()) {
-    for (const [eid, ev] of Object.entries(ftExisting.val() as Record<string, { name?: string }>)) {
-      if (ev.name === input.name) {
+    const scope = currentTesterScope(); // 같은 범위(테스터: 자기 대회, 그 밖: 실제 대회) 안에서만
+    for (const [eid, ev] of Object.entries(ftExisting.val() as Record<string, { name?: string; ownerUid?: unknown; isTest?: unknown }>)) {
+      if (ev.name === input.name && registryScopeOf(ev) === scope) {
         return JSON.stringify({ error: `"${input.name}" 대회가 이미 존재합니다 (ID: ${eid}). 삭제 후 다시 생성하거나 다른 이름을 사용하세요.` });
       }
     }
@@ -115,6 +118,7 @@ export async function setupFullTournament(input: Record<string, unknown>): Promi
     format: isFullLeague ? "full_league" : "group_league",
     formatType: isFullLeague ? "round_robin" : "group_knockout",
     status: "draft",
+    ...ownerStampForTournament(),
     // 규칙 단일 설정원 (resolveCompetitionRules가 읽는다). 아래 레거시 필드는 옛 화면 호환용 같은 값이다.
     rules: setupRules.tournamentRules,
     gameConfig: { winScore: qualWinScore, setsToWin: qualSetsToWin },

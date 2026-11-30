@@ -3,13 +3,17 @@
     "config": {
       "adminPin": {
         ".read": "auth.token.role === 'admin'",
-        ".write": "(auth != null && !data.exists()) || auth.token.role === 'admin'",
+        ".write": "(auth != null && !data.exists() && root.child('config/testMode/enabled').val() !== true && auth.token.role !== 'tester') || auth.token.role === 'admin'",
         ".validate": "newData.isString() && newData.val().length >= 10"
       },
       "adminExists": {
         ".read": true,
-        ".write": "(auth != null && !data.exists()) || auth.token.role === 'admin'",
+        ".write": "(auth != null && !data.exists() && root.child('config/testMode/enabled').val() !== true && auth.token.role !== 'tester') || auth.token.role === 'admin'",
         ".validate": "newData.isBoolean()"
+      },
+      "testMode": {
+        ".read": true,
+        ".write": false
       },
       "$other": {
         ".validate": false
@@ -18,21 +22,22 @@
     "admins": {
       ".read": "auth.token.role === 'admin'",
       "$adminId": {
-        ".write": "(auth != null && !root.child('admins').exists() && !root.child('config/adminPin').exists()) || auth.token.role === 'admin'",
+        ".write": "(auth != null && !root.child('admins').exists() && !root.child('config/adminPin').exists() && root.child('config/testMode/enabled').val() !== true && auth.token.role !== 'tester') || auth.token.role === 'admin'",
         ".validate": "newData.hasChildren(['name', 'pin']) && newData.child('name').isString() && newData.child('pin').isString() && newData.child('pin').val().length >= 10"
       }
     },
     "tournaments": {
       ".read": true,
+      ".indexOn": ["ownerUid", "isTest"],
       "$tournamentId": {
-        ".write": "auth.token.role === 'admin'",
+        ".write": "auth.token.role === 'admin' || ((auth.token.role === 'tester' && root.child('config/testMode/enabled').val() === true) && ((data.child('ownerUid').val() === auth.uid && data.child('isTest').val() === true && (!newData.exists() || (newData.child('ownerUid').val() === auth.uid && newData.child('isTest').val() === true))) || (!data.exists() && newData.child('ownerUid').val() === auth.uid && newData.child('isTest').val() === true && !root.child('matches/' + $tournamentId).exists() && !root.child('teams/' + $tournamentId).exists() && !root.child('schedule/' + $tournamentId).exists() && !root.child('tournamentPlayers/' + $tournamentId).exists() && !root.child('tournamentReferees/' + $tournamentId).exists() && !root.child('notifications/' + $tournamentId).exists() && !root.child('playerPrivate/' + $tournamentId).exists() && !root.child('lineups/' + $tournamentId).exists() && !root.child('advancementConflicts/' + $tournamentId).exists() && !root.child('auditLog/' + $tournamentId).exists())))",
         ".validate": "newData.hasChildren(['name', 'status']) && newData.child('name').isString() && newData.child('status').isString()"
       }
     },
     "matches": {
       ".read": true,
       "$tournamentId": {
-        ".write": "auth.token.role === 'admin' || auth.token.role === 'referee'",
+        ".write": "auth.token.role === 'admin' || auth.token.role === 'referee' || ((auth.token.role === 'tester' && root.child('config/testMode/enabled').val() === true) && (root.child('tournaments/' + $tournamentId + '/ownerUid').val() === auth.uid || newData.parent().parent().child('tournaments/' + $tournamentId + '/ownerUid').val() === auth.uid)) || (auth.token.role === 'testReferee' && root.child('config/testMode/enabled').val() === true && root.child('tournaments/' + $tournamentId + '/isTest').val() === true && root.child('tournaments/' + $tournamentId + '/ownerUid').val() === auth.token.ownerUid)",
         "$matchId": {
           ".validate": "newData.hasChildren(['tournamentId', 'status']) && (!data.exists() || !data.child('updatedAt').exists() || !newData.child('updatedAt').exists() || newData.child('updatedAt').val() > data.child('updatedAt').val())",
           "status": { ".validate": "newData.isString() && (newData.val() === 'pending' || newData.val() === 'in_progress' || newData.val() === 'completed')" },
@@ -44,21 +49,21 @@
     },
     "tournamentPlayers": {
       ".read": true,
-      "$tournamentId": { ".write": "auth.token.role === 'admin'" }
+      "$tournamentId": { ".write": "auth.token.role === 'admin' || ((auth.token.role === 'tester' && root.child('config/testMode/enabled').val() === true) && (root.child('tournaments/' + $tournamentId + '/ownerUid').val() === auth.uid || newData.parent().parent().child('tournaments/' + $tournamentId + '/ownerUid').val() === auth.uid))" }
     },
     "tournamentReferees": {
       ".read": true,
-      "$tournamentId": { ".write": "auth.token.role === 'admin'" }
+      "$tournamentId": { ".write": "auth.token.role === 'admin' || ((auth.token.role === 'tester' && root.child('config/testMode/enabled').val() === true) && (root.child('tournaments/' + $tournamentId + '/ownerUid').val() === auth.uid || newData.parent().parent().child('tournaments/' + $tournamentId + '/ownerUid').val() === auth.uid))" }
     },
     "teams": {
       ".read": true,
-      "$tournamentId": { ".write": "auth.token.role === 'admin'" }
+      "$tournamentId": { ".write": "auth.token.role === 'admin' || ((auth.token.role === 'tester' && root.child('config/testMode/enabled').val() === true) && (root.child('tournaments/' + $tournamentId + '/ownerUid').val() === auth.uid || newData.parent().parent().child('tournaments/' + $tournamentId + '/ownerUid').val() === auth.uid))" }
     },
     "lineups": {
       "$tournamentId": {
         "$matchId": {
-          ".read": "auth.token.role === 'admin' || auth.token.role === 'referee'",
-          ".write": "(auth.token.role === 'admin' || auth.token.role === 'referee') && !root.child('matches').child($tournamentId).child($matchId).child('lineupRevealedAt').exists()",
+          ".read": "auth.token.role === 'admin' || auth.token.role === 'referee' || ((auth.token.role === 'tester' && root.child('config/testMode/enabled').val() === true) && root.child('tournaments/' + $tournamentId + '/ownerUid').val() === auth.uid) || (auth.token.role === 'testReferee' && root.child('config/testMode/enabled').val() === true && root.child('tournaments/' + $tournamentId + '/isTest').val() === true && root.child('tournaments/' + $tournamentId + '/ownerUid').val() === auth.token.ownerUid)",
+          ".write": "(auth.token.role === 'admin' || auth.token.role === 'referee' || ((auth.token.role === 'tester' && root.child('config/testMode/enabled').val() === true) && (root.child('tournaments/' + $tournamentId + '/ownerUid').val() === auth.uid || newData.parent().parent().parent().child('tournaments/' + $tournamentId + '/ownerUid').val() === auth.uid)) || (auth.token.role === 'testReferee' && root.child('config/testMode/enabled').val() === true && root.child('tournaments/' + $tournamentId + '/isTest').val() === true && root.child('tournaments/' + $tournamentId + '/ownerUid').val() === auth.token.ownerUid)) && !root.child('matches').child($tournamentId).child($matchId).child('lineupRevealedAt').exists()",
           "$side": {
             ".validate": "($side === 'team1' || $side === 'team2') && newData.hasChildren(['order', 'submittedAt'])"
           }
@@ -67,8 +72,8 @@
     },
     "playerPrivate": {
       "$tournamentId": {
-        ".read": "auth.token.role === 'admin'",
-        ".write": "auth.token.role === 'admin'",
+        ".read": "auth.token.role === 'admin' || ((auth.token.role === 'tester' && root.child('config/testMode/enabled').val() === true) && root.child('tournaments/' + $tournamentId + '/ownerUid').val() === auth.uid)",
+        ".write": "auth.token.role === 'admin' || ((auth.token.role === 'tester' && root.child('config/testMode/enabled').val() === true) && (root.child('tournaments/' + $tournamentId + '/ownerUid').val() === auth.uid || newData.parent().parent().child('tournaments/' + $tournamentId + '/ownerUid').val() === auth.uid))",
         "$playerId": {
           "birthYear": { ".validate": "newData.isNumber() && newData.val() >= 1900 && newData.val() <= 2100" },
           "$other": { ".validate": false }
@@ -77,7 +82,7 @@
     },
     "schedule": {
       ".read": true,
-      "$tournamentId": { ".write": "auth.token.role === 'admin'" }
+      "$tournamentId": { ".write": "auth.token.role === 'admin' || ((auth.token.role === 'tester' && root.child('config/testMode/enabled').val() === true) && (root.child('tournaments/' + $tournamentId + '/ownerUid').val() === auth.uid || newData.parent().parent().child('tournaments/' + $tournamentId + '/ownerUid').val() === auth.uid))" }
     },
     "players": {
       ".read": true,
@@ -89,7 +94,7 @@
     "referees": {
       ".read": "auth != null",
       "$refereeId": {
-        ".write": "auth.token.role === 'admin'",
+        ".write": "auth.token.role === 'admin' || ((auth.token.role === 'tester' && root.child('config/testMode/enabled').val() === true) && ((!data.exists() && newData.child('ownerUid').val() === auth.uid && newData.child('isTest').val() === true) || (data.child('ownerUid').val() === auth.uid && data.child('isTest').val() === true && (!newData.exists() || (newData.child('ownerUid').val() === auth.uid && newData.child('isTest').val() === true)))))",
         ".validate": "newData.hasChildren(['name']) && newData.child('name').isString()",
         "pin": {
           ".read": "auth.token.role === 'admin'",
@@ -100,13 +105,13 @@
     "courts": {
       ".read": true,
       "$courtId": {
-        ".write": "auth.token.role === 'admin'",
+        ".write": "auth.token.role === 'admin' || ((auth.token.role === 'tester' && root.child('config/testMode/enabled').val() === true) && ((!data.exists() && newData.child('ownerUid').val() === auth.uid && newData.child('isTest').val() === true) || (data.child('ownerUid').val() === auth.uid && data.child('isTest').val() === true && (!newData.exists() || (newData.child('ownerUid').val() === auth.uid && newData.child('isTest').val() === true)))))",
         ".validate": "newData.hasChildren(['name']) && newData.child('name').isString()"
       }
     },
     "notifications": {
       ".read": true,
-      "$tournamentId": { ".write": "auth.token.role === 'admin'" }
+      "$tournamentId": { ".write": "auth.token.role === 'admin' || ((auth.token.role === 'tester' && root.child('config/testMode/enabled').val() === true) && (root.child('tournaments/' + $tournamentId + '/ownerUid').val() === auth.uid || newData.parent().parent().child('tournaments/' + $tournamentId + '/ownerUid').val() === auth.uid))" }
     },
     "pushSubscriptions": {
       ".read": false,
@@ -132,11 +137,12 @@
     },
     "advancementConflicts": {
       ".read": "auth.token.role === 'admin'",
-      "$tournamentId": { ".write": "auth.token.role === 'admin'" }
+      "$tournamentId": { ".read": "(auth.token.role === 'tester' && root.child('config/testMode/enabled').val() === true) && root.child('tournaments/' + $tournamentId + '/ownerUid').val() === auth.uid", ".write": "auth.token.role === 'admin' || ((auth.token.role === 'tester' && root.child('config/testMode/enabled').val() === true) && (root.child('tournaments/' + $tournamentId + '/ownerUid').val() === auth.uid || newData.parent().parent().child('tournaments/' + $tournamentId + '/ownerUid').val() === auth.uid))" }
     },
     "auditLog": {
-      "$tournamentId": { ".read": "auth.token.role === 'admin'", ".write": false }
+      "$tournamentId": { ".read": "auth.token.role === 'admin' || ((auth.token.role === 'tester' && root.child('config/testMode/enabled').val() === true) && root.child('tournaments/' + $tournamentId + '/ownerUid').val() === auth.uid)", ".write": false }
     },
+    "chatbotUsage": { ".read": false, ".write": false },
     "chatbotConfirmations": { ".read": false, ".write": false },
     "auth": {
       "rateLimits": {
@@ -144,6 +150,10 @@
         ".write": false
       },
       "loginRateLimits": {
+        ".read": false,
+        ".write": false
+      },
+      "testerRateLimits": {
         ".read": false,
         ".write": false
       }

@@ -11,6 +11,8 @@ import * as logger from "firebase-functions/logger";
 import * as admin from "firebase-admin";
 import { db } from "../db-helpers";
 import { verifyPinAgainstStored, findAdminByPin } from "../lib/pin-verify";
+import { refereeClaims } from "../lib/tester-session";
+import { parseTestMode } from "../shared/rules/testMode";
 
 import { ALLOWED_ORIGINS } from "../cors";
 
@@ -176,7 +178,7 @@ export const verifyRefereePin = onRequest(
         res.status(401).json({ error: "심판을 찾을 수 없습니다." });
         return;
       }
-      const referee = refSnap.val() as { pin?: string; name?: string };
+      const referee = refSnap.val() as { pin?: string; name?: string; isTest?: unknown; ownerUid?: unknown };
       if (!referee.pin || !verifyPinAgainstStored(pin, referee.pin)) {
         await recordFailure(rlKey);
         res.status(401).json({ error: "심판 PIN이 올바르지 않습니다." });
@@ -185,11 +187,18 @@ export const verifyRefereePin = onRequest(
 
       await clearRateLimit(rlKey);
 
+      // T1: 테스터가 만든 심판은 testReferee(그 테스터 대회만, 테스트 모드일 때만)
+      const testModeOn = referee.isTest === true
+        ? parseTestMode((await db.ref("config/testMode").once("value")).val()).enabled
+        : false;
+      const claim = refereeClaims(referee, refereeId, testModeOn);
+      if (!claim.ok) {
+        res.status(403).json({ error: claim.error });
+        return;
+      }
+
       const uid = `referee:${refereeId}`;
-      const customToken = await admin.auth().createCustomToken(uid, {
-        role: "referee",
-        refereeId,
-      });
+      const customToken = await admin.auth().createCustomToken(uid, claim.claims);
 
       logger.info("Referee login success", { refereeId });
       res.json({ customToken, refereeId, refereeName: referee.name ?? null });

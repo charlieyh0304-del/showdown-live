@@ -30,6 +30,8 @@ import DivisionManager from '../components/tournament-detail/DivisionManager';
 import DivisionEntries from '../components/tournament-detail/DivisionEntries';
 import DivisionSubRankings from '@shared/components/DivisionSubRankings';
 import { listDivisions } from '@shared/rules/divisions';
+import { inRegistryScope, isOwnedBy, registryScopeOf } from '@shared/rules/testMode';
+import { useAuth } from '@shared/hooks/useAuth';
 import {
   adminDivisionScope, divisionPlayers, divisionTeamsWrite, eligibilityIssueText, entrantEligibilityIssues, entryPaths, removePlayerFromDivision, tournamentYear,
 } from '@shared/utils/divisionScope';
@@ -68,8 +70,13 @@ export default function TournamentDetail() {
   const { players: globalPlayers, loading: gpLoading } = usePlayers();
   const { players: tournamentPlayers, loading: tpLoading, addPlayer: addTournamentPlayer, deletePlayer: deleteTournamentPlayer, addPlayersFromGlobal } = useTournamentLocalPlayers(id ?? null);
   const { teams, setTeamsBulk } = useTeams(id ?? null);
-  const { referees, addReferee, updateReferee } = useReferees();
-  const { courts, addCourt } = useCourts();
+  const { referees: allReferees, addReferee, updateReferee } = useReferees();
+  const { courts: allCourts, addCourt } = useCourts();
+  const { isTester, testerUid } = useAuth();
+  // 공개 테스트(T1): 대회의 명부 범위 — 테스트 대회는 그 테스터의 코트·심판만, 실제 대회는 테스트 코트·심판을 쓰지 않는다
+  const registryScope = registryScopeOf(tournament);
+  const referees = useMemo(() => allReferees.filter(r => inRegistryScope(r, registryScope)), [allReferees, registryScope]);
+  const courts = useMemo(() => allCourts.filter(c => inRegistryScope(c, registryScope)), [allCourts, registryScope]);
   const { schedule, setScheduleBulk, updateScheduleSlot } = useSchedule(id ?? null);
   // 부(M1d): 고른 부 하나를 '그 부만 있는 대회'처럼 탭에 넘긴다. 부가 없는 기존 대회는 모두 그대로 통과한다.
   const [divisionId, setDivisionId] = useState<string | null>(null);
@@ -107,6 +114,20 @@ export default function TournamentDetail() {
           {t('admin.tournamentDetail.backToDashboard')}
         </button>
       </div>
+    );
+  }
+
+  // 공개 테스트(T1): 테스터는 남의 대회를 관리 화면으로 열지 않는다 (DB 규칙도 쓰기를 막는다)
+  if (isTester && !isOwnedBy(tournament, testerUid)) {
+    return (
+      <section className="card max-w-2xl mx-auto text-center space-y-4 py-10" aria-labelledby="not-owner-title">
+        <h1 id="not-owner-title" className="text-2xl font-bold text-yellow-400">{t('common.testMode.notOwnerTitle')}</h1>
+        <p className="text-gray-200">{t('common.testMode.notOwner')}</p>
+        <div className="flex gap-3 justify-center flex-wrap">
+          <button className="btn btn-primary" onClick={() => navigate('/admin')}>{t('common.testMode.backToList')}</button>
+          <button className="btn btn-secondary" onClick={() => navigate(`/spectator/tournament/${tournament.id}`)}>{t('common.testMode.watchInSpectator')}</button>
+        </div>
+      </section>
     );
   }
 

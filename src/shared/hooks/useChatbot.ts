@@ -1,5 +1,7 @@
 import { useState, useCallback, useRef } from 'react';
 import { auth } from '@shared/config/firebase';
+// 앱이 초기화한 기본 i18next 인스턴스 (@shared/i18n은 브라우저 저장소를 읽어 테스트에서 불러오지 않는다)
+import i18n from 'i18next';
 
 export type ChatRole = 'admin' | 'referee' | 'spectator';
 
@@ -24,6 +26,13 @@ export interface ChatAction {
   tool: string;
   input: Record<string, unknown>;
   result: string;
+}
+
+/** 서버 오류 → 화면 문구. 공개 테스트 하루 한도(T1)는 화면 언어로 알린다 */
+export function chatErrorMessage(data: { error?: unknown; code?: unknown; limit?: unknown }, status: number, t: (key: string, opts?: Record<string, unknown>) => string): string {
+  if (data.code === 'tester_daily_limit') return t('common.testMode.chatbotDailyLimit', { limit: typeof data.limit === 'number' ? data.limit : '' });
+  if (data.code === 'test_global_daily_limit') return t('common.testMode.chatbotGlobalLimit');
+  return typeof data.error === 'string' && data.error ? data.error : `HTTP ${status}`;
 }
 
 const PROJECT_ID = import.meta.env.VITE_FIREBASE_PROJECT_ID || 'showdown-b5cc7';
@@ -150,7 +159,7 @@ export function useChatbot(userRole: ChatRole, tournamentId?: string, contextInf
 
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.error || `HTTP ${res.status}`);
+        throw new Error(chatErrorMessage(errData, res.status, (k, o) => String(i18n.t(k, o))));
       }
 
       const data = await res.json();

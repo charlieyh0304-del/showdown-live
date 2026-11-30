@@ -217,6 +217,9 @@ export interface TournamentTemplate {
 // ===== 대회 =====
 export interface Tournament {
   id: string;
+  /** 공개 테스트(T1): 만든 사람 uid와 테스터가 만든 것 표시 (rules/testMode.ts) */
+  ownerUid?: string;
+  isTest?: boolean;
   name: string;
   date: string;
   endDate?: string;
@@ -306,6 +309,9 @@ export interface Player {
 // ===== 심판 =====
 export interface Referee {
   id: string;
+  /** 공개 테스트(T1): 만든 사람 uid와 테스터가 만든 것 표시 (rules/testMode.ts) */
+  ownerUid?: string;
+  isTest?: boolean;
   name: string;
   role: 'main' | 'assistant';
   pin?: string; // SHA-256 해시
@@ -316,6 +322,9 @@ export interface Referee {
 // ===== 경기장 =====
 export interface Court {
   id: string;
+  /** 공개 테스트(T1): 만든 사람 uid와 테스터가 만든 것 표시 (rules/testMode.ts) */
+  ownerUid?: string;
+  isTest?: boolean;
   name: string;
   location?: string;
   assignedReferees: string[];
@@ -716,6 +725,10 @@ export interface Admin {
 // ===== 인증 세션 =====
 export interface AuthSession {
   mode: 'admin' | 'referee';
+  /** 공개 테스트 테스터(T1): 관리자 화면을 쓰되 자기 대회만 (PIN 없음, DB 규칙이 막는다) */
+  tester?: boolean;
+  /** 테스터의 Firebase uid (내 대회 판별) */
+  testerUid?: string;
   adminId?: string;
   adminName?: string;
   refereeId?: string;

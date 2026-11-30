@@ -87,7 +87,8 @@ describe("database.rules.json", () => {
     expect(rules.auditLog).toBeDefined();
     expect(rules.auditLog[".read"]).toBeUndefined();
     expect(rules.auditLog[".write"]).toBeUndefined();
-    expect(rules.auditLog.$tournamentId[".read"]).toBe("auth.token.role === 'admin'");
+    // 관리자, 또는 공개 테스트 중 그 대회 주인 테스터(T1 — database-rules.test.ts가 평가로 확인)
+    expect(rules.auditLog.$tournamentId[".read"]).toMatch(/^auth\.token\.role === 'admin' \|\| /);
     expect(rules.auditLog.$tournamentId[".write"]).toBe(false);
   });
   it("chatbotConfirmations: server only", () => {

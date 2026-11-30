@@ -11,6 +11,7 @@ import {
 import { isObject, toList } from "../shared/rules/competitionRules";
 import { divisionIdOfMatch, hasDivisionNodes } from "../shared/rules/divisions";
 import { teamMemberMap } from "../shared/rules/scheduling";
+import { filterRegistry, registryScopeOf } from "../shared/rules/testMode";
 
 type Data = Record<string, unknown>;
 const str = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
@@ -33,7 +34,8 @@ export function asMap(v: unknown): Record<string, Data> {
 
 export async function loadScheduleData(tid: string, get: (path: string) => Promise<unknown>): Promise<ScheduleData> {
   const [tour, matches, courts, teams, schedule] = await Promise.all([get(`tournaments/${tid}`), get(`matches/${tid}`), get("courts"), get(`teams/${tid}`), get(`schedule/${tid}`)]);
-  return { tid, tour: isObject(tour) ? tour : {}, matches: asMap(matches), courts: asMap(courts), teams: asMap(teams), schedule: asMap(schedule) };
+  // 명부 범위(T1): 테스트 대회는 그 테스터의 코트만, 실제 대회는 테스트 코트를 쓰지 않는다
+  return { tid, tour: isObject(tour) ? tour : {}, matches: asMap(matches), courts: filterRegistry(asMap(courts), registryScopeOf(isObject(tour) ? tour : null)), teams: asMap(teams), schedule: asMap(schedule) };
 }
 
 const pt = (v: unknown, fallback: string): string => (TIME_RE.test(str(v)) ? str(v) : fallback);

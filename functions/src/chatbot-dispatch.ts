@@ -8,6 +8,8 @@
  * 0. 먼저 부(division) 인자를 정한다(chatbot-divisions.ts): 부가 여러 개인데 정하지 않으면 실행하지 않고 묻게 한다.
  * 관리자 화면의 '적용'/'취소' 버튼은 applyConfirmed/cancelConfirmed로 모델 없이 저장된 인자를 그대로 실행·취소한다.
  * Firebase 연결은 DispatchDeps로 주입한다(chatbot-firebase-deps.ts, 테스트는 메모리).
+ * T1 공개 테스트: ctx.tester가 있으면 맨 먼저 테스터 관문(chatbot-tester.ts: 내 대회·내 코트·심판만, 대회 수 한도,
+ * 전역 설정 잠금)을 지난다. 도구는 부른 사람(actor)과 함께 실행해 새 대회·코트·심판에 주인 표시가 붙는다.
  */
 import {
   auditEntry, auditTournamentId, consumeConfirmation, CONSUME_MESSAGES, isWriteTool, issueConfirmation, withoutToken,
@@ -15,11 +17,14 @@ import {
 } from "./chatbot-safety";
 import { confirmationFor, type Getter } from "./chatbot-confirm";
 import { resolveToolDivision } from "./chatbot-divisions";
+import { testerToolGate, type TesterContext } from "./chatbot-tester";
+import type { Actor } from "./shared/rules/testMode";
 
 type Data = Record<string, unknown>;
 
 export interface DispatchDeps {
-  execute(name: string, input: Data): Promise<string>;
+  /** actor: 부른 사람 (핸들러가 새 대회·명부에 주인 표시를 붙이고 테스터 명부로 좁힌다, lib/actor.ts) */
+  execute(name: string, input: Data, actor?: Actor): Promise<string>;
   confirmStore: ConfirmStore;
   audit(tid: string, entry: AuditEntry): Promise<void>;
   get: Getter;
@@ -38,9 +43,17 @@ export interface DispatchResult {
   pending?: PendingConfirmation;
 }
 
-async function runWrite(name: string, input: Data, uid: string, deps: DispatchDeps, confirmed: boolean): Promise<string> {
+export interface DispatchContext {
+  uid: string | null;
+  /** 공개 테스트 테스터 (없으면 관리자·심판·관람자 — 지금까지와 같다) */
+  tester?: TesterContext;
+}
+
+const actorOf = (ctx: DispatchContext): Actor | undefined => (ctx.uid ? { uid: ctx.uid, tester: !!ctx.tester } : undefined);
+
+async function runWrite(name: string, input: Data, uid: string, deps: DispatchDeps, confirmed: boolean, actor: Actor): Promise<string> {
   const clean = withoutToken(input);
-  const result = await deps.execute(name, clean);
+  const result = await deps.execute(name, clean, actor);
   try {
     await deps.audit(auditTournamentId(clean, result), auditEntry({ uid, tool: name, input: clean, result, now: deps.now(), confirmed }));
   } catch {
@@ -49,19 +62,25 @@ async function runWrite(name: string, input: Data, uid: string, deps: DispatchDe
   return result;
 }
 
-export async function dispatchTool(name: string, rawInput: Data, ctx: { uid: string | null }, deps: DispatchDeps): Promise<DispatchResult> {
+export async function dispatchTool(name: string, rawInput: Data, ctx: DispatchContext, deps: DispatchDeps): Promise<DispatchResult> {
+  // T1: 테스터는 자기 대회·명부만 (읽기 도구 포함, 부 관문보다 먼저)
+  if (ctx.tester) {
+    if (!ctx.uid) return { result: JSON.stringify({ error: "로그인한 테스터만 쓸 수 있습니다.", code: "unauthenticated" }) };
+    const tg = await testerToolGate(name, rawInput, ctx.uid, deps.get, ctx.tester);
+    if (!tg.ok) return { result: JSON.stringify({ error: tg.error, code: tg.code }) };
+  }
   // 부(M1d): divisionId를 정한다(이름 → ID, 하나뿐이면 채움, 여럿인데 없으면 묻기). 확인 토큰 해시도 정한 인자로.
   const gate = await resolveToolDivision(name, rawInput, deps.get);
   if (!gate.ok) return { result: gate.result };
   const input = gate.input;
-  if (!isWriteTool(name)) return { result: await deps.execute(name, input) };
+  if (!isWriteTool(name)) return { result: await deps.execute(name, input, actorOf(ctx)) };
   if (!ctx.uid) return { result: JSON.stringify({ error: "로그인한 관리자만 바꿀 수 있습니다.", code: "unauthenticated" }) };
   const token = typeof input.confirmToken === "string" ? input.confirmToken : "";
   const clean = withoutToken(input);
   if (token) {
     const c = await consumeConfirmation(deps.confirmStore, token, { uid: ctx.uid, now: deps.now(), tool: name, input: clean });
     if (!c.ok) return { result: JSON.stringify({ error: CONSUME_MESSAGES[c.code], code: `confirm_${c.code}` }) };
-    return { result: await runWrite(name, clean, ctx.uid, deps, true) };
+    return { result: await runWrite(name, clean, ctx.uid, deps, true, actorOf(ctx)!) };
   }
   const need = await confirmationFor(name, clean, deps.get);
   if (need) {
@@ -77,15 +96,20 @@ export async function dispatchTool(name: string, rawInput: Data, ctx: { uid: str
       pending: { token: issued.token, tool: name, preview: need.preview, expiresAt: issued.expiresAt },
     };
   }
-  return { result: await runWrite(name, clean, ctx.uid, deps, false) };
+  return { result: await runWrite(name, clean, ctx.uid, deps, false, actorOf(ctx)!) };
 }
 
 /** 화면 '적용' 버튼: 저장된 도구·인자를 그대로 실행 */
-export async function applyConfirmed(token: string, uid: string | null, deps: DispatchDeps): Promise<{ ok: boolean; tool?: string; preview?: string; result: string }> {
+export async function applyConfirmed(token: string, uid: string | null, deps: DispatchDeps, tester?: TesterContext): Promise<{ ok: boolean; tool?: string; preview?: string; result: string }> {
   if (!uid) return { ok: false, result: JSON.stringify({ error: "로그인한 관리자만 적용할 수 있습니다.", code: "unauthenticated" }) };
   const c = await consumeConfirmation(deps.confirmStore, token, { uid, now: deps.now() });
   if (!c.ok) return { ok: false, result: JSON.stringify({ error: CONSUME_MESSAGES[c.code], code: `confirm_${c.code}` }) };
-  const result = await runWrite(c.record.tool, c.record.input, uid, deps, true);
+  // T1: 미리보기 뒤에 바뀐 것이 없는지 실행 직전에 테스터 관문을 다시 본다 (토큰은 이미 썼다)
+  if (tester) {
+    const tg = await testerToolGate(c.record.tool, c.record.input, uid, deps.get, tester);
+    if (!tg.ok) return { ok: false, tool: c.record.tool, result: JSON.stringify({ error: tg.error, code: tg.code }) };
+  }
+  const result = await runWrite(c.record.tool, c.record.input, uid, deps, true, { uid, tester: !!tester });
   return { ok: true, tool: c.record.tool, preview: c.record.preview, result };
 }
 

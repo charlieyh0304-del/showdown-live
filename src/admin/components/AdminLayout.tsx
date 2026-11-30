@@ -1,7 +1,8 @@
 import { useState, useEffect, useCallback, useRef, useMemo, type ReactNode } from 'react';
 import { NavLink, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { useAuth, useAdminPinExists } from '@shared/hooks/useAuth';
+import { useAuth, useAdminPinExists, type StartTestingResult } from '@shared/hooks/useAuth';
+import { useTestMode } from '@shared/hooks/useTestMode';
 import { hashPinWithSalt, generateSalt, createRateLimiter } from '@shared/utils/crypto';
 import { ref, update } from 'firebase/database';
 import { database } from '@shared/config/firebase';
@@ -14,8 +15,19 @@ interface AdminLayoutProps {
 
 export default function AdminLayout({ children }: AdminLayoutProps) {
   const { t } = useTranslation();
-  const { isAdmin, loginAdmin, logout } = useAuth();
+  const { isAdmin, isTester, loginAdmin, startTesting, logout } = useAuth();
   const adminPinExists = useAdminPinExists();
+  const testMode = useTestMode();
+  const [testEnded, setTestEnded] = useState(false);
+
+  // 공개 테스트를 끄면(T1 스위치) 테스터 세션을 닫는다 — DB 규칙은 이미 쓰기를 막는다
+  useEffect(() => {
+    if (isTester && testMode && !testMode.enabled) {
+      logout();
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- 끝난 이유를 로그인 화면에 알린다
+      setTestEnded(true);
+    }
+  }, [isTester, testMode, logout]);
   const navigate = useNavigate();
   const mainRef = useRef<HTMLElement>(null);
   const prevIsAdmin = useRef(isAdmin);
@@ -31,10 +43,27 @@ export default function AdminLayout({ children }: AdminLayoutProps) {
     prevIsAdmin.current = isAdmin;
   }, [isAdmin, t]);
 
-  if (adminPinExists === null) {
+  if (adminPinExists === null || testMode === null) {
     return (
       <div className="flex items-center justify-center min-h-screen" aria-live="polite">
         <p className="text-2xl text-yellow-400 animate-pulse">{t('common.loading')}</p>
+      </div>
+    );
+  }
+
+  const testOn = testMode.enabled;
+
+  if (!isAdmin && testOn) {
+    // 공개 테스트 중: 누구나 '테스트 시작'(PIN 없음). 관리자 PIN 처음 설정은 잠근다(DB 규칙도 막는다).
+    return (
+      <div className="flex flex-col items-center gap-6 p-4 py-10">
+        <TesterStart onStart={startTesting} />
+        {adminPinExists
+          ? <>
+              <p className="text-gray-300 text-center">{t('common.testMode.orAdmin')}</p>
+              <AdminLogin onLogin={loginAdmin} embedded />
+            </>
+          : <p className="text-gray-300 text-center max-w-md">{t('common.testMode.pinSetupLocked')}</p>}
       </div>
     );
   }
@@ -44,7 +73,12 @@ export default function AdminLayout({ children }: AdminLayoutProps) {
   }
 
   if (!isAdmin) {
-    return <AdminLogin onLogin={loginAdmin} />;
+    return (
+      <>
+        {testEnded && <p role="status" className="text-center text-yellow-300 font-semibold pt-6 px-4">{t('common.testMode.ended')}</p>}
+        <AdminLogin onLogin={loginAdmin} />
+      </>
+    );
   }
 
   return (
@@ -197,7 +231,57 @@ function AdminPinSetup() {
   );
 }
 
-function AdminLogin({ onLogin }: { onLogin: (pin: string) => Promise<boolean> }) {
+/** 공개 테스트 시작 (T1). 처음 초점은 이 버튼(설명은 aria-describedby로 함께 읽힌다). */
+function TesterStart({ onStart }: { onStart: () => Promise<StartTestingResult> }) {
+  const { t } = useTranslation();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const buttonRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    buttonRef.current?.focus();
+  }, []);
+
+  const handleStart = useCallback(async () => {
+    setError('');
+    setBusy(true);
+    try {
+      const r = await onStart();
+      if (!r.ok) {
+        setError(r.code === 'test_mode_off' ? t('common.testMode.startOff')
+          : r.code === 'rate_limited' ? t('common.testMode.startRateLimited')
+          : t('common.testMode.startFailed', { message: r.message || r.code }));
+        buttonRef.current?.focus();
+      }
+    } catch (e) {
+      setError(t('common.testMode.startFailed', { message: (e as Error).message }));
+      buttonRef.current?.focus();
+    } finally {
+      setBusy(false);
+    }
+  }, [onStart, t]);
+
+  return (
+    <section aria-labelledby="tester-start-title" className="card w-full max-w-md space-y-4 border-2 border-yellow-400">
+      <h1 id="tester-start-title" className="text-3xl font-bold text-yellow-400 text-center">{t('common.testMode.startTitle')}</h1>
+      <p id="tester-start-desc" className="text-gray-200">{t('common.testMode.startDescription')}</p>
+      <button
+        ref={buttonRef}
+        type="button"
+        className="btn btn-primary w-full"
+        onClick={handleStart}
+        disabled={busy}
+        aria-describedby={error ? 'tester-start-desc tester-start-error' : 'tester-start-desc'}
+      >
+        {busy ? t('common.testMode.starting') : t('common.testMode.startButton')}
+      </button>
+      {busy && <p role="status" className="sr-only">{t('common.testMode.starting')}</p>}
+      {error && <p id="tester-start-error" className="text-red-400 font-semibold" role="alert">{error}</p>}
+    </section>
+  );
+}
+
+function AdminLogin({ onLogin, embedded = false }: { onLogin: (pin: string) => Promise<boolean>; embedded?: boolean }) {
   const { t } = useTranslation();
   const [pin, setPin] = useState('');
   const [error, setError] = useState('');
@@ -209,8 +293,9 @@ function AdminLogin({ onLogin }: { onLogin: (pin: string) => Promise<boolean> })
   const rateLimiter = useMemo(() => createRateLimiter(5, 30000), []);
 
   useEffect(() => {
-    inputRef.current?.focus();
-  }, []);
+    // 공개 테스트 화면 안에서는 '테스트 시작' 버튼이 처음 초점을 갖는다
+    if (!embedded) inputRef.current?.focus();
+  }, [embedded]);
 
   // 잠금 타이머 업데이트
   useEffect(() => {
@@ -265,9 +350,11 @@ function AdminLogin({ onLogin }: { onLogin: (pin: string) => Promise<boolean> })
   }, []);
 
   return (
-    <div className="flex items-center justify-center min-h-screen p-4" onKeyDown={handleKeyDown}>
+    <div className={`flex items-center justify-center p-4 w-full ${embedded ? '' : 'min-h-screen'}`} onKeyDown={handleKeyDown}>
       <form onSubmit={handleSubmit} className="card w-full max-w-md space-y-6">
-        <h1 className="text-3xl font-bold text-yellow-400 text-center">{t('admin.login.title')}</h1>
+        {embedded
+          ? <h2 className="text-2xl font-bold text-yellow-400 text-center">{t('admin.login.title')}</h2>
+          : <h1 className="text-3xl font-bold text-yellow-400 text-center">{t('admin.login.title')}</h1>}
         <div>
           <label htmlFor="admin-pin" className="block mb-2 font-semibold">{t('admin.login.pinLabel')}</label>
           <input

@@ -6,7 +6,10 @@ import { database } from '@shared/config/firebase';
 import { useTournaments } from '@shared/hooks/useFirebase';
 import { useAuth } from '@shared/hooks/useAuth';
 import { verifyPin, createRateLimiter } from '@shared/utils/crypto';
-import type { TournamentStatus, TournamentType } from '@shared/types';
+import { useTestMode } from '@shared/hooks/useTestMode';
+import { TestBadge } from '@shared/components/TestModeBanner';
+import { isOwnedBy, isTestItem } from '@shared/rules/testMode';
+import type { Tournament, TournamentStatus, TournamentType } from '@shared/types';
 
 const STATUS_KEYS: Record<TournamentStatus, string> = {
   draft: 'common.tournamentStatus.draft',
@@ -40,8 +43,16 @@ const TYPE_KEYS: Record<TournamentType, string> = {
 
 export default function AdminHome() {
   const { t } = useTranslation();
-  const { tournaments, loading, deleteTournament } = useTournaments();
+  const { tournaments: allTournaments, loading, deleteTournament } = useTournaments();
+  const { isTester, testerUid } = useAuth();
+  const testMode = useTestMode();
+  // 공개 테스트(T1): 테스터는 내가 만든 대회만 본다(다른 대회는 관전 화면에서)
+  const tournaments = useMemo(() => (isTester ? allTournaments.filter(tour => isOwnedBy(tour, testerUid)) : allTournaments), [allTournaments, isTester, testerUid]);
+  const maxTests = testMode?.maxTournamentsPerTester ?? 0;
+  const atQuota = isTester && tournaments.length >= maxTests;
   const navigate = useNavigate();
+  // aria-label이 안쪽 TestBadge 글자를 덮으므로 화면낭독기용 이름에 테스트 표시를 직접 붙인다 (T1)
+  const a11yName = (tour: Tournament) => (isTestItem(tour) ? `${tour.name}, ${t('common.testMode.badge')}` : tour.name);
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
 
@@ -72,9 +83,16 @@ export default function AdminHome() {
           className="btn btn-primary"
           onClick={() => navigate('/admin/tournament/new')}
           aria-label={t('admin.home.createTournament')}
+          disabled={atQuota}
+          aria-describedby={isTester ? 'tester-quota' : undefined}
         >
           {t('admin.home.createTournament')}
         </button>
+        {isTester && (
+          <p id="tester-quota" className={atQuota ? 'text-orange-300 font-semibold' : 'text-gray-300'}>
+            {atQuota ? t('common.testMode.quotaReached', { max: maxTests }) : t('common.testMode.quotaInfo', { max: maxTests, count: tournaments.length })}
+          </p>
+        )}
       </div>
 
       {tournaments.length === 0 ? (
@@ -112,9 +130,10 @@ export default function AdminHome() {
                             role="button"
                             tabIndex={0}
                             onKeyDown={e => { if (e.key === 'Enter') navigate(`/admin/tournament/${tour.id}`); }}
-                            aria-label={t('admin.home.tournamentDetailAriaLabel', { name: tour.name })}
+                            aria-label={t('admin.home.tournamentDetailAriaLabel', { name: a11yName(tour) })}
                           >
                             <span className="font-semibold">{tour.name}</span>
+                            {isTestItem(tour) && <> <TestBadge t={t} /></>}
                             <div className="flex items-center gap-2 mt-1 flex-wrap">
                               <span className="text-cyan-400 text-sm">{t(TYPE_KEYS[tour.type])}</span>
                               <span className={`px-2 py-0.5 rounded-full text-xs font-bold ${STATUS_COLORS[tour.status]}`}>
@@ -125,7 +144,7 @@ export default function AdminHome() {
                           <button
                             className="btn btn-danger text-sm px-3 py-1"
                             onClick={() => setDeleteTarget(tour.id)}
-                            aria-label={t('admin.home.deleteTournamentAriaLabel', { name: tour.name })}
+                            aria-label={t('admin.home.deleteTournamentAriaLabel', { name: a11yName(tour) })}
                           >
                             {t('common.delete')}
                           </button>
@@ -143,9 +162,9 @@ export default function AdminHome() {
                       role="button"
                       tabIndex={0}
                       onKeyDown={e => { if (e.key === 'Enter') navigate(`/admin/tournament/${tour.id}`); }}
-                      aria-label={t('admin.home.tournamentDetailAriaLabel', { name: tour.name })}
+                      aria-label={t('admin.home.tournamentDetailAriaLabel', { name: a11yName(tour) })}
                     >
-                      <h2 className="text-xl font-bold truncate">{tour.name}</h2>
+                      <h2 className="text-xl font-bold truncate">{tour.name}{isTestItem(tour) && <> <TestBadge t={t} /></>}</h2>
                       <div className="flex items-center gap-3 mt-2 flex-wrap">
                         <span className="text-gray-400">{tour.date}</span>
                         <span className="text-cyan-400">{t(TYPE_KEYS[tour.type])}</span>
@@ -157,7 +176,7 @@ export default function AdminHome() {
                     <button
                       className="btn btn-danger"
                       onClick={() => setDeleteTarget(tour.id)}
-                      aria-label={t('admin.home.deleteTournamentAriaLabel', { name: tour.name })}
+                      aria-label={t('admin.home.deleteTournamentAriaLabel', { name: a11yName(tour) })}
                     >
                       {t('common.delete')}
                     </button>
@@ -175,6 +194,7 @@ export default function AdminHome() {
           onConfirm={handleDelete}
           onCancel={() => setDeleteTarget(null)}
           deleting={deleting}
+          noPin={isTester}
         />
       )}
     </div>
@@ -182,10 +202,12 @@ export default function AdminHome() {
 }
 
 // ===== 삭제 확인 모달 (포커스 트랩 + Firebase PIN 검증 + 레이트 리미팅) =====
-function DeleteConfirmModal({ tournamentName, onConfirm, onCancel, deleting }: { tournamentName: string; onConfirm: () => void; onCancel: () => void; deleting: boolean }) {
+/** noPin: 공개 테스트 테스터(PIN 없음, T1) — 자기 테스트 대회만 보이고 DB 규칙이 다른 대회 삭제를 막는다 */
+function DeleteConfirmModal({ tournamentName, onConfirm, onCancel, deleting, noPin = false }: { tournamentName: string; onConfirm: () => void; onCancel: () => void; deleting: boolean; noPin?: boolean }) {
   const { t } = useTranslation();
   const dialogRef = useRef<HTMLDivElement>(null);
   const passwordRef = useRef<HTMLInputElement>(null);
+  const cancelRef = useRef<HTMLButtonElement>(null);
   const previousFocus = useRef<HTMLElement | null>(null);
   const [password, setPassword] = useState('');
   const [passwordError, setPasswordError] = useState('');
@@ -208,11 +230,12 @@ function DeleteConfirmModal({ tournamentName, onConfirm, onCancel, deleting }: {
   // 모달 열릴 때 포커스 저장 및 이동
   useEffect(() => {
     previousFocus.current = document.activeElement as HTMLElement;
-    passwordRef.current?.focus();
+    // PIN이 없으면 안전한 '취소'에 먼저 초점
+    (noPin ? cancelRef.current : passwordRef.current)?.focus();
     return () => {
       previousFocus.current?.focus();
     };
-  }, []);
+  }, [noPin]);
 
   // 포커스 트랩 + Escape 키 처리
   useEffect(() => {
@@ -299,6 +322,9 @@ function DeleteConfirmModal({ tournamentName, onConfirm, onCancel, deleting }: {
         <p className="text-lg mb-4 text-center">
           {t('admin.deleteModal.confirmMessage', { name: tournamentName })}
         </p>
+        {noPin ? (
+          <p id="delete-no-pin" className="text-orange-300 mb-4 text-center">{t('common.testMode.deleteNoPin')}</p>
+        ) : (
         <div className="mb-4">
           <label htmlFor="admin-password" className="block text-sm text-gray-400 mb-1">{t('admin.deleteModal.pinPrompt')}</label>
           <input
@@ -322,16 +348,19 @@ function DeleteConfirmModal({ tournamentName, onConfirm, onCancel, deleting }: {
             </p>
           )}
         </div>
+        )}
         <div className="flex gap-4">
           <button
             className="btn btn-danger flex-1"
-            onClick={handleConfirmWithPassword}
-            disabled={deleting || verifying || !password || isLocked}
+            onClick={noPin ? onConfirm : handleConfirmWithPassword}
+            disabled={noPin ? deleting : (deleting || verifying || !password || isLocked)}
             aria-label={t('admin.deleteModal.deleteConfirmAriaLabel')}
+            aria-describedby={noPin ? 'delete-no-pin' : undefined}
           >
             {deleting ? t('common.deleting') : verifying ? t('admin.deleteModal.verifying') : t('common.delete')}
           </button>
           <button
+            ref={cancelRef}
             className="btn btn-secondary flex-1"
             onClick={onCancel}
             aria-label={t('common.cancel')}

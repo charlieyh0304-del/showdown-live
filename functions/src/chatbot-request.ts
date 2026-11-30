@@ -11,9 +11,30 @@
  */
 import { applyConfirmed, cancelConfirmed, dispatchTool, type DispatchDeps, type PendingConfirmation } from "./chatbot-dispatch";
 import { READ_TOOLS, resultSummary } from "./chatbot-safety";
+import type { TesterContext } from "./chatbot-tester";
 
 type Data = Record<string, unknown>;
-export type ChatRoleName = "admin" | "referee" | "spectator";
+/** tester: 공개 테스트 참가자(T1) — 관리자 도구를 쓰되 자기 대회만 (chatbot-tester.ts) */
+export type ChatRoleName = "admin" | "tester" | "referee" | "spectator";
+
+/** 관리자 도구(쓰기)를 쓸 수 있는 역할 */
+export const canManage = (role: ChatRoleName): boolean => role === "admin" || role === "tester";
+
+/**
+ * 토큰으로 검증한 역할과 화면이 요청한 역할 → 이번 요청의 역할. 요청이 검증보다 높으면 검증된 역할.
+ * 테스터는 관리자 화면에서 userRole "admin"을 보내도 테스터다(관리자 권한으로 올라가지 않는다).
+ * testModeOn이 아니면 테스터 토큰은 관람자로 본다(스위치를 끄면 바로 권한이 없어진다).
+ */
+export function effectiveChatRole(requested: unknown, tokenRole: unknown, testModeOn: boolean): ChatRoleName {
+  const verified: ChatRoleName = tokenRole === "admin" ? "admin"
+    : tokenRole === "tester" ? (testModeOn ? "tester" : "spectator")
+    : tokenRole === "referee" || tokenRole === "testReferee" ? "referee"
+    : "spectator";
+  const req: ChatRoleName = requested === "admin" || requested === "referee" || requested === "spectator" ? requested : "spectator";
+  if (verified === "tester") return req === "spectator" || req === "referee" ? req : "tester";
+  const LEVEL: Record<ChatRoleName, number> = { spectator: 0, referee: 1, tester: 2, admin: 3 };
+  return LEVEL[req] <= LEVEL[verified] ? req : verified;
+}
 
 const TOKEN_RE = /^[0-9a-f]{32}$/;
 const MAX_CARRIED = 5;
@@ -47,14 +68,16 @@ export async function handleConfirmAction(
   role: ChatRoleName,
   uid: string | null,
   deps: DispatchDeps,
+  tester?: TesterContext,
 ): Promise<{ status: number; body: Data }> {
-  if (role !== "admin") return { status: 403, body: { error: "관리자만 적용할 수 있습니다." } };
+  if (!canManage(role)) return { status: 403, body: { error: "관리자만 적용할 수 있습니다." } };
+  if (role === "tester" && !tester) return { status: 403, body: { error: "공개 테스트가 꺼져 있습니다." } };
   const token = typeof action.token === "string" ? action.token : "";
   if (action.decision === "cancel") {
     const ok = await cancelConfirmed(token, uid, deps);
     return { status: 200, body: { reply: ok ? "취소했습니다. 아무것도 바뀌지 않았습니다." : "이미 처리했거나 시간이 지난 미리보기입니다. 아무것도 바뀌지 않았습니다.", actions: [], applied: false, cancelled: ok } };
   }
-  const r = await applyConfirmed(token, uid, deps);
+  const r = await applyConfirmed(token, uid, deps, role === "tester" ? tester : undefined);
   const sum = resultSummary(r.result);
   const applied = r.ok && sum.ok;
   return {
@@ -115,8 +138,12 @@ export function createToolRunner(opts: {
   deps: DispatchDeps;
   /** 모델에게 보인 도구 이름 (내부 워크플로 도구는 모델이 직접 부를 수 없다) */
   allowedTools: ReadonlySet<string>;
+  /** role이 tester일 때 꼭 준다 (대회 수 한도) */
+  tester?: TesterContext;
 }): ToolRunner {
   const { role, uid, deps, allowedTools } = opts;
+  // 테스터 관문 정보가 없으면 테스터에게 쓰기를 열지 않는다
+  const tester = role === "tester" ? opts.tester : undefined;
   const issued = new Set<string>();
   const pending: PendingConfirmation[] = [];
   const resolved: ResolvedConfirmation[] = [];
@@ -124,7 +151,8 @@ export function createToolRunner(opts: {
 
   async function run(name: string, input: Data): Promise<string> {
     if (!allowedTools.has(name)) return err(`"${name}" 도구는 쓸 수 없습니다.`, "tool_not_available");
-    if (role !== "admin" && !READ_TOOLS.has(name)) return err("읽기 도구만 쓸 수 있습니다.", "read_only");
+    if (role === "tester" && !tester) return err("공개 테스트가 꺼져 있습니다.", "test_mode_off");
+    if (!canManage(role) && !READ_TOOLS.has(name)) return err("읽기 도구만 쓸 수 있습니다.", "read_only");
     const token = typeof input.confirmToken === "string" ? input.confirmToken : "";
     if (token && issued.has(token)) return sameTurn();
 
@@ -135,12 +163,12 @@ export function createToolRunner(opts: {
         if (ok) resolved.push({ token, outcome: "cancelled" });
         return JSON.stringify(ok ? { success: true, message: "취소했습니다. 아무것도 바뀌지 않았습니다." } : { error: "이미 처리했거나 시간이 지난 미리보기입니다.", code: "confirm_not_found" });
       }
-      const r = await applyConfirmed(token, uid, deps);
+      const r = await applyConfirmed(token, uid, deps, tester);
       if (r.ok) resolved.push({ token, outcome: resultSummary(r.result).ok ? "applied" : "failed" });
       return r.result;
     }
 
-    const r = await dispatchTool(name, input, { uid }, deps);
+    const r = await dispatchTool(name, input, { uid, ...(tester ? { tester } : {}) }, deps);
     if (r.pending) {
       issued.add(r.pending.token);
       pending.push(r.pending);

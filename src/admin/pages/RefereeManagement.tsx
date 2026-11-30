@@ -1,9 +1,11 @@
-import { useState, useCallback, useEffect, useRef } from 'react';
+import { useState, useCallback, useEffect, useRef, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useReferees } from '@shared/hooks/useFirebase';
 import { hashPinWithSalt, generateSalt } from '@shared/utils/crypto';
 import { useFocusTrap } from '@referee/hooks/useFocusTrap';
 import type { Referee } from '@shared/types';
+import { useAuth } from '@shared/hooks/useAuth';
+import { inRegistryScope } from '@shared/rules/testMode';
 
 interface RefereeForm {
   name: string;
@@ -15,7 +17,10 @@ const EMPTY_FORM: RefereeForm = { name: '', role: 'main', pin: '' };
 
 export default function RefereeManagement() {
   const { t } = useTranslation();
-  const { referees, loading, addReferee, updateReferee, deleteReferee } = useReferees();
+  const { referees: allReferees, loading, addReferee, updateReferee, deleteReferee } = useReferees();
+  // 공개 테스트(T1): 테스터는 자기가 만든 심판만 보고 PIN도 자기 심판에만 정한다 (DB 규칙도 막는다)
+  const { isTester, testerUid } = useAuth();
+  const referees = useMemo(() => (isTester ? allReferees.filter(r => inRegistryScope(r, testerUid)) : allReferees), [allReferees, isTester, testerUid]);
   const [modalMode, setModalMode] = useState<'add' | 'edit' | null>(null);
   const [editId, setEditId] = useState<string | null>(null);
   const [form, setForm] = useState<RefereeForm>(EMPTY_FORM);
@@ -130,6 +135,7 @@ export default function RefereeManagement() {
     <div className="space-y-6">
       <div className="text-center space-y-4">
         <h1 className="text-3xl font-bold text-yellow-400">{t('admin.referees.title')}</h1>
+        {isTester && <p className="text-gray-300 w-full">{t('common.testMode.registryScope')}</p>}
         <button className="btn btn-primary" onClick={openAdd} aria-label={t('admin.referees.addReferee')}>
           {t('admin.referees.addReferee')}
         </button>

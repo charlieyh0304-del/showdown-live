@@ -5,6 +5,8 @@ import { useAuth } from '@shared/hooks/useAuth';
 import { useTournaments, useReferees } from '@shared/hooks/useFirebase';
 import { createRateLimiter } from '@shared/utils/crypto';
 import type { Tournament, Referee, TournamentStatus } from '@shared/types';
+import { TestBadge } from '@shared/components/TestModeBanner';
+import { inRegistryScope, isTestItem, registryScopeOf } from '@shared/rules/testMode';
 
 type Step = 'tournament' | 'referee' | 'pin';
 
@@ -26,6 +28,8 @@ const TOURNAMENT_STATUS_ICONS: Record<TournamentStatus, string> = {
 
 export default function RefereeLogin() {
   const { t } = useTranslation();
+  const translate = t; // 목록 안에서 t가 대회 변수로 가려진다
+  const testBadgeLabel = t('common.testMode.badge');
   const navigate = useNavigate();
   const { loginReferee } = useAuth();
   const { tournaments, loading: tournamentsLoading } = useTournaments(20);
@@ -54,6 +58,11 @@ export default function RefereeLogin() {
   const isLocked = lockoutSeconds > 0;
 
   const activeTournaments = tournaments.filter(t => t.status !== 'completed');
+  // 고른 대회의 명부 범위 심판만 (실제 대회 = 실제 심판, 테스트 대회 = 그 테스터의 심판, T1)
+  const scopedReferees = useMemo(
+    () => (selectedTournament ? referees.filter(r => inRegistryScope(r, registryScopeOf(selectedTournament))) : []),
+    [referees, selectedTournament],
+  );
 
   const TOURNAMENT_STATUS_LABELS: Record<TournamentStatus, string> = {
     draft: t('referee.login.tournamentStatusLabels.draft'),
@@ -164,10 +173,10 @@ export default function RefereeLogin() {
                     key={t.id}
                     className="btn btn-primary btn-large w-full text-left"
                     onClick={() => handleSelectTournament(t)}
-                    aria-label={`${TOURNAMENT_STATUS_LABELS[t.status]}: ${t.name}`}
+                    aria-label={`${TOURNAMENT_STATUS_LABELS[t.status]}: ${t.name}${isTestItem(t) ? `, ${testBadgeLabel}` : ''}`}
                   >
                     <div className="flex items-center justify-between">
-                      <div className="font-bold">{t.name}</div>
+                      <div className="font-bold">{t.name}{isTestItem(t) && <> <TestBadge t={translate} /></>}</div>
                       <span className={`px-2 py-0.5 rounded-full text-xs font-bold ${TOURNAMENT_STATUS_COLORS[t.status]}`}>
                         {TOURNAMENT_STATUS_ICONS[t.status]} {TOURNAMENT_STATUS_LABELS[t.status]}
                       </span>
@@ -190,13 +199,13 @@ export default function RefereeLogin() {
               <p className="text-center text-gray-400 text-xl animate-pulse">
                 {t('referee.login.loadingReferees')}
               </p>
-            ) : referees.length === 0 ? (
+            ) : scopedReferees.length === 0 ? (
               <p className="text-center text-gray-400 text-xl">
                 {t('referee.login.noReferees')}
               </p>
             ) : (
               <div className="flex flex-col gap-4">
-                {referees.map(r => (
+                {scopedReferees.map(r => (
                   <button
                     key={r.id}
                     className="btn btn-secondary btn-large w-full"

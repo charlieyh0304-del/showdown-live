@@ -8,6 +8,8 @@ const db = admin.database();
 
 export { chatbot } from "./chatbot";
 export { verifyAdminPin, verifyRefereePin } from "./handlers/auth";
+// 공개 테스트 모드(T1): 테스터 시작(PIN 없음, config/testMode가 켜졌을 때만) · 테스터 대회 수 한도
+export { startTesterSession, enforceTesterQuota } from "./handlers/tester";
 // 실경기 승자/패자 자동 진출 (푸시 알림 onMatchChange와 별개 함수)
 export { advanceOnMatchResult } from "./triggers/advance-on-match-result";
 import { favoriteInMatch, favoriteSideInfo, matchParticipants, selectSubscriptions, type PushMatchLike } from "./lib/push-targets";

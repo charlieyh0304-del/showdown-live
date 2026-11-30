@@ -234,7 +234,7 @@ export const TOOL_DEFINITIONS: Tool[] = [
 
   {
     name: "delete_tournament",
-    description: "대회+경기+선수+스케줄+팀 전부 삭제. 관리자 PIN 필수(사용자에게 물어볼 것). SHA-256/PBKDF2 검증. 동일 이름 대회 존재 확인.",
+    description: "대회+경기+선수+스케줄+팀 전부 삭제. 관리자 PIN 필수(사용자에게 물어볼 것). SHA-256/PBKDF2 검증. 공개 테스트의 테스터는 PIN 없이 자기 대회만 지운다(adminPin은 빈 문자열, 묻지 말 것). 동일 이름 대회 존재 확인.",
     input_schema: {
       type: "object" as const,
       properties: {

@@ -1,7 +1,9 @@
-import { useState, useCallback, useEffect, useRef } from 'react';
+import { useState, useCallback, useEffect, useRef, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useCourts, useReferees } from '@shared/hooks/useFirebase';
 import type { Court } from '@shared/types';
+import { useAuth } from '@shared/hooks/useAuth';
+import { inRegistryScope } from '@shared/rules/testMode';
 
 interface CourtForm {
   name: string;
@@ -13,8 +15,12 @@ const EMPTY_FORM: CourtForm = { name: '', location: '', assignedReferees: [] };
 
 export default function CourtManagement() {
   const { t } = useTranslation();
-  const { courts, loading, addCourt, updateCourt, deleteCourt } = useCourts();
-  const { referees } = useReferees();
+  const { courts: allCourts, loading, addCourt, updateCourt, deleteCourt } = useCourts();
+  const { referees: allReferees } = useReferees();
+  // 공개 테스트(T1): 테스터는 자기가 만든 코트·심판만 (DB 규칙도 다른 항목 쓰기를 막는다)
+  const { isTester, testerUid } = useAuth();
+  const courts = useMemo(() => (isTester ? allCourts.filter(c => inRegistryScope(c, testerUid)) : allCourts), [allCourts, isTester, testerUid]);
+  const referees = useMemo(() => (isTester ? allReferees.filter(r => inRegistryScope(r, testerUid)) : allReferees), [allReferees, isTester, testerUid]);
   const [modalMode, setModalMode] = useState<'add' | 'edit' | null>(null);
   const [editId, setEditId] = useState<string | null>(null);
   const [form, setForm] = useState<CourtForm>(EMPTY_FORM);
@@ -124,6 +130,7 @@ export default function CourtManagement() {
     <div className="space-y-6">
       <div className="text-center space-y-4">
         <h1 className="text-3xl font-bold text-yellow-400">{t('admin.courts.title')}</h1>
+        {isTester && <p className="text-gray-300 w-full">{t('common.testMode.registryScope')}</p>}
         <button className="btn btn-primary" onClick={openAdd} aria-label={t('admin.courts.addCourt')}>
           {t('admin.courts.addCourt')}
         </button>

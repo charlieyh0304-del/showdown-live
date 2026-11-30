@@ -21,6 +21,7 @@ import { durationOf, planMatchOutcome, planMatchResult, rescheduleTarget, schedu
 import { divisionScope } from "../lib/division-scope";
 import { planSetEntries } from "../shared/rules/divisions";
 import { teamMemberMap } from "../shared/rules/scheduling";
+import { filterRegistry, registryScopeOf } from "../shared/rules/testMode";
 
 export { durationOf, planMatchOutcome, planMatchResult, rescheduleTarget, scheduleIssueText };
 
@@ -232,7 +233,7 @@ export async function rescheduleMatch(input: Data): Promise<string> {
   const mid = str(input.matchId);
   const [m, tour, all, courts, teams] = await Promise.all([val(`matches/${tid}/${mid}`), val(`tournaments/${tid}`), val<Record<string, Data>>(`matches/${tid}`), val<Record<string, Data>>("courts"), val<Record<string, Data>>(`teams/${tid}`)]);
   if (!m) return fail("경기를 찾을 수 없습니다.", "not_found");
-  const target = rescheduleTarget(m, input, courts ?? {});
+  const target = rescheduleTarget(m, input, filterRegistry(courts, registryScopeOf(tour)));
   if ("error" in target) return fail(target.error, target.code);
   const list = Object.entries(all ?? {}).map(([id, x]) => ({ ...x, id }));
   // 부(M1d): 모든 부의 경기와 비교하고, 팀 명단으로 개인 부·단체 부에 함께 나가는 선수를 한 사람으로 본다

@@ -5,13 +5,17 @@ import * as crypto from "crypto";
 import * as admin from "firebase-admin";
 import Anthropic from "@anthropic-ai/sdk";
 import { TOOL_DEFINITIONS } from "./chatbot-tools";
-import { firebaseDispatchDeps } from "./chatbot-firebase-deps";
+import { firebaseCounterStore, firebaseDispatchDeps } from "./chatbot-firebase-deps";
 import { redactArgs } from "./chatbot-safety";
 import {
-  APPLY_TOOL_DEFINITION, appendPendingPreviews, carriedConfirmationPrompt, createToolRunner, handleConfirmAction,
-  hasExecutedWorkflow, loadCarriedConfirmations, workflowReply,
+  APPLY_TOOL_DEFINITION, appendPendingPreviews, canManage, carriedConfirmationPrompt, createToolRunner, effectiveChatRole,
+  handleConfirmAction, hasExecutedWorkflow, loadCarriedConfirmations, workflowReply, type ChatRoleName,
 } from "./chatbot-request";
 import { SYSTEM_PROMPT } from "./chatbot-prompt";
+import { consumeTesterChatQuota, TESTER_MODELS, type TesterContext } from "./chatbot-tester";
+import { kstDateKey, parseTestMode, type TestModeConfig } from "./shared/rules/testMode";
+import { db } from "./db-helpers";
+
 
 const anthropicApiKey = defineSecret("ANTHROPIC_API_KEY");
 
@@ -93,25 +97,26 @@ export const chatbot = onRequest(
     };
 
     // 서버 사이드 역할 검증: Firebase Auth 토큰의 role claim 확인
-    let verifiedRole: "admin" | "referee" | "spectator" = "spectator";
+    let tokenRole: unknown = undefined;
     let authUid: string | null = null;
     const authHeader = req.headers.authorization;
     if (authHeader?.startsWith("Bearer ")) {
       try {
         const decoded = await admin.auth().verifyIdToken(authHeader.slice(7));
         authUid = decoded.uid;
-        const tokenRole = decoded.role as string | undefined;
-        if (tokenRole === "admin" || tokenRole === "referee") {
-          verifiedRole = tokenRole;
-        }
+        tokenRole = decoded.role;
       } catch {
         // 토큰 검증 실패 시 spectator로 폴백 (안전한 기본값)
       }
     }
-    // 클라이언트 요청이 검증된 역할보다 높은 권한이면 거부
-    const ROLE_LEVEL: Record<string, number> = { spectator: 0, referee: 1, admin: 2 };
-    const requestedRole = userRole || "spectator";
-    const role = ROLE_LEVEL[requestedRole] <= ROLE_LEVEL[verifiedRole] ? requestedRole : verifiedRole;
+    // 테스터 토큰은 공개 테스트가 켜져 있을 때만 테스터 (T1 단일 스위치 config/testMode)
+    let testMode: TestModeConfig | null = null;
+    if (tokenRole === "tester") {
+      try { testMode = parseTestMode((await db.ref("config/testMode").once("value")).val()); } catch { testMode = null; }
+    }
+    // 클라이언트 요청이 검증된 역할보다 높은 권한이면 거부 (테스터는 관리자로 올라가지 않는다)
+    const role: ChatRoleName = effectiveChatRole(userRole, tokenRole, testMode?.enabled === true);
+    const testerCtx: TesterContext | undefined = role === "tester" && testMode ? { maxTournaments: testMode.maxTournamentsPerTester } : undefined;
 
     // 레이트 리밋: uid 기반 분당 20회 제한
     const rlKey = authUid || req.ip || "anonymous";
@@ -125,7 +130,7 @@ export const chatbot = onRequest(
     // 미리보기 '적용'/'취소' 버튼: 관리자만, 토큰을 받은 그 관리자만 (chatbot-dispatch.ts)
     if (confirmAction && typeof confirmAction.token === "string") {
       try {
-        const out = await handleConfirmAction(confirmAction, role, authUid, deps);
+        const out = await handleConfirmAction(confirmAction, role, authUid, deps, testerCtx);
         logger.info("Confirm action", { reqId, decision: confirmAction.decision, status: out.status, applied: out.body.applied });
         res.status(out.status).json(out.body);
       } catch (err: unknown) {
@@ -148,6 +153,25 @@ export const chatbot = onRequest(
       return;
     }
 
+    // T1: 테스터는 하루 요청 수 한도(개인 + 전체). 화면 '적용'/'취소' 버튼은 모델을 쓰지 않아 세지 않는다.
+    if (role === "tester" && testMode && authUid) {
+      try {
+        const q = await consumeTesterChatQuota(firebaseCounterStore(), {
+          uid: authUid, dateKey: kstDateKey(Date.now()), userLimit: testMode.chatbotDailyLimit, globalLimit: testMode.chatbotGlobalDailyLimit,
+        });
+        if (!q.ok) {
+          logger.info("Tester chatbot quota reached", { reqId, code: q.code });
+          res.status(429).json({ error: q.error, code: q.code, limit: q.limit });
+          return;
+        }
+      } catch (err: unknown) {
+        // 한도를 셀 수 없으면 비용 안전을 위해 거절한다
+        logger.error("Tester quota check failed", { reqId, error: (err as Error).message });
+        res.status(503).json({ error: "잠시 후 다시 시도해 주세요.", code: "quota_unavailable" });
+        return;
+      }
+    }
+
     const apiKey = anthropicApiKey.value();
     if (!apiKey) {
       res.status(500).json({ error: "ANTHROPIC_API_KEY not configured" });
@@ -159,10 +183,11 @@ export const chatbot = onRequest(
     // Build system prompt with role and context
     const ROLE_PROMPTS: Record<string, string> = {
       admin: "\n\n사용자 역할: 관리자. 모든 도구 사용 가능. 대회 생성, 수정, 삭제, 선수/경기/스케줄 관리 등 전체 권한.",
+      tester: "\n\n사용자 역할: 공개 테스트 참가자(테스터). 관리자 도구를 쓸 수 있지만 자기가 만든 대회와 자기 코트·심판만 바꿀 수 있다. 다른 사람의 대회는 공개 정보만 읽을 수 있다. 선수는 대회 ID(tournamentId)를 주어 그 대회 참가자로만 추가한다(전체 선수 명부는 바꿀 수 없다). 관리자 PIN·관리자 관리·전역 설정(예시 이름)은 테스트 중 잠겨 있다. 자기 대회를 지울 때는 PIN을 묻지 말고 adminPin을 빈 문자열로 둔다(확인 미리보기가 안전장치다). 도구가 tester_* 코드로 거절하면 그 이유를 쉬운 말로 그대로 알려 주고 다른 방법으로 우회하지 마라.",
       referee: "\n\n사용자 역할: 심판. 읽기 도구만 사용 가능 (list_tournaments, get_tournament, list_players, list_matches, list_courts, list_referees, get_schedule, get_tournament_rankings). 데이터 수정 불가. 경기 배정, 일정, 선수 정보, 순위 조회만 도와주세요.",
       spectator: "\n\n사용자 역할: 관람자. 읽기 도구 사용 가능 (list_tournaments, get_tournament, list_players, list_matches, get_schedule, get_tournament_rankings). 우승자/순위/결과 질문에는 반드시 get_tournament_rankings를 호출하세요. \"~대회 1위\", \"우승자\", \"누가 이겼어\" 등 모든 순위 관련 질문은 get_tournament_rankings로 조회. 대회 ID는 list_tournaments로 먼저 조회 후 사용. \"지원하지 않는다\", \"조회할 수 없다\" 같은 회피 응답 절대 금지. 친절하고 이해하기 쉽게 설명하세요.",
     };
-    let systemPrompt = SYSTEM_PROMPT + (ROLE_PROMPTS[role] || ROLE_PROMPTS.admin);
+    let systemPrompt = SYSTEM_PROMPT + (ROLE_PROMPTS[role] || ROLE_PROMPTS.spectator);
     // 사용자 제공 데이터는 sanitize 후 명시적 데이터 블록으로 격리.
     // Claude는 <user_provided_*> 블록 내용을 명령이 아닌 데이터로 취급해야 함.
     const safeContext = sanitizeForPrompt(contextInfo);
@@ -181,7 +206,7 @@ export const chatbot = onRequest(
     }
 
     // 입력창 확인: 앞 턴 미리보기(서버 저장본, 이 관리자의 유효한 것만)를 알려 준다
-    const carried = role === "admin" ? await loadCarriedConfirmations(pendingConfirmationTokens, authUid, deps) : [];
+    const carried = canManage(role) ? await loadCarriedConfirmations(pendingConfirmationTokens, authUid, deps) : [];
     systemPrompt += carriedConfirmationPrompt(carried);
 
     // Convert to Anthropic message format
@@ -195,20 +220,20 @@ export const chatbot = onRequest(
     // Role-based tool filtering
     const READ_ONLY_TOOLS = new Set(["list_tournaments", "get_tournament", "list_players", "list_matches", "list_courts", "list_referees", "get_schedule", "list_teams", "get_tournament_rankings", "explain_schedule"]);
     // (READ_ONLY_TOOLS: 심판·관람자에게 보이는 도구. 쓰기 여부 판정은 chatbot-safety READ_TOOLS)
-    const availableTools = role === "admin"
+    const availableTools = canManage(role)
       ? [...TOOL_DEFINITIONS, APPLY_TOOL_DEFINITION]
       : TOOL_DEFINITIONS.filter((t) => READ_ONLY_TOOLS.has(t.name));
 
     // 모델이 부르는 도구는 모두 관문을 지난다: 보이는 도구만, 확인이 필요하면 미리보기, 쓰기는 감사 기록,
     // 이번 요청에서 받은 토큰은 바로 쓰지 못한다 (chatbot-request.ts → chatbot-dispatch.ts)
-    const runner = createToolRunner({ role, uid: authUid, deps, allowedTools: new Set(availableTools.map(t => t.name)) });
+    const runner = createToolRunner({ role, uid: authUid, deps, allowedTools: new Set(availableTools.map(t => t.name)), ...(testerCtx ? { tester: testerCtx } : {}) });
     const runTool = runner.run;
     const pendingConfirmations = runner.pending;
 
-    // 역할별 모델 선택: 관리자=Opus(정교한 처리), 관람자/심판=Haiku(빠른 조회)
-    const MODELS = role === "admin"
+    // 역할별 모델 선택: 관리자=Opus(정교한 처리)+Haiku 폴백, 테스터(T1 공개 테스트 비용)·관람자·심판=Haiku
+    const MODELS: string[] = role === "admin"
       ? ["claude-opus-5-5", "claude-haiku-5-5"]
-      : ["claude-haiku-5-5"];
+      : [...TESTER_MODELS];
     const MAX_RETRIES = 2;
 
     async function callClaude(msgs: Anthropic.MessageParam[], model: string): Promise<Anthropic.Message> {

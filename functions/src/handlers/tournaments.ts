@@ -2,6 +2,8 @@
  * Tournament CRUD 핸들러
  */
 import { db, hashPinSHA256, hashPinPBKDF2 } from "../db-helpers";
+import { currentTesterScope, ownerStampForTournament, stripOwnershipForTester } from "../lib/actor";
+import { isOwnedBy, isTestItem, registryScopeOf, TOURNAMENT_CHILD_ROOTS } from "../shared/rules/testMode";
 import { DEFAULT_INDIVIDUAL_SCORING, DEFAULT_TEAM_SCORING, isTeamType } from "../shared/rules/competitionRules";
 import { rankingConfigUpdate, timeLimitRuleUpdate } from "../lib/tournament-update";
 import { teamCompositionRuleUpdate } from "../lib/team-ops";
@@ -62,8 +64,10 @@ export async function createTournament(input: Record<string, unknown>): Promise<
   if (input.name) {
     const ctExisting = await db.ref("tournaments").once("value");
     if (ctExisting.exists()) {
-      for (const [eid, ev] of Object.entries(ctExisting.val() as Record<string, { name?: string }>)) {
-        if (ev.name === input.name) {
+      // 같은 이름 검사는 같은 범위 안에서만 (테스터: 자기 대회, 그 밖: 실제 대회) — 다른 테스터 대회 ID를 알려 주지 않는다
+      const scope = currentTesterScope();
+      for (const [eid, ev] of Object.entries(ctExisting.val() as Record<string, { name?: string; ownerUid?: unknown; isTest?: unknown }>)) {
+        if (ev.name === input.name && registryScopeOf(ev) === scope) {
           return JSON.stringify({ error: `"${input.name}" 대회가 이미 존재합니다 (ID: ${eid}). 삭제 후 다시 생성하거나 다른 이름을 사용하세요.` });
         }
       }
@@ -88,6 +92,7 @@ export async function createTournament(input: Record<string, unknown>): Promise<
     rules: { scoring: { [isTeam ? "team" : "individual"]: { winScore, setsToWin, maxSets: setsToWin * 2 - 1 } } },
     // 옛 화면 호환 (개인전 gameConfig, 단체전 teamMatchSettings)
     ...(isTeam ? { teamMatchSettings: { winScore, setsToWin, minLead: 2 } } : { gameConfig: { winScore, setsToWin } }),
+    ...ownerStampForTournament(),
     createdAt: now,
     updatedAt: now,
   };
@@ -97,7 +102,7 @@ export async function createTournament(input: Record<string, unknown>): Promise<
 
 export async function updateTournament(input: Record<string, unknown>): Promise<string> {
   const { tournamentId, rankingUpTo, outOfRange, thirdPlace, fifthToEighth, classificationGroups, timeLimitMinutes, timeLimitUnit, goldenGoalMode, ibsaSanctioned, stageId, teamComposition, divisionId, ...fields } = input;
-  const updates: Record<string, unknown> = { ...fields, updatedAt: Date.now() };
+  const updates: Record<string, unknown> = { ...stripOwnershipForTester(fields), updatedAt: Date.now() };
   delete updates.tournamentId;
   delete updates.divisions;
   delete updates.activeDivisionId;
@@ -180,6 +185,15 @@ export async function deleteTournament(tid: string, pin: string): Promise<string
   const tourCheck = await db.ref(`tournaments/${tid}`).once("value");
   if (!tourCheck.exists()) return JSON.stringify({ error: "대회를 찾을 수 없습니다." });
 
+  // T1 테스터: 관리자 PIN을 모르므로 PIN을 받지도, 관리자 PIN과 비교하지도 않는다(비교하면 PIN 추측 통로가 된다).
+  // 자기 테스트 대회만 지운다(챗봇 관문이 먼저 보지만 여기서도 확인). 안전장치는 확인 미리보기다.
+  const scope = currentTesterScope();
+  if (scope) {
+    const t = tourCheck.val() as Record<string, unknown>;
+    if (!isTestItem(t) || !isOwnedBy(t, scope)) return JSON.stringify({ error: "내가 만든 대회만 지울 수 있습니다.", code: "tester_not_owner" });
+    return removeTournamentData(tid, t.name, true);
+  }
+
   // Brute force 방어: 잠금 상태 먼저 확인
   const lockedFor = await checkRateLimit(tid);
   if (lockedFor > 0) {
@@ -221,18 +235,17 @@ export async function deleteTournament(tid: string, pin: string): Promise<string
   // 성공 → 카운터 정리
   await clearRateLimit(tid);
 
-  const tourSnap = await db.ref(`tournaments/${tid}/name`).once("value");
-  const tourName = tourSnap.exists() ? tourSnap.val() : tid;
+  return removeTournamentData(tid, (tourCheck.val() as Record<string, unknown>).name, false);
+}
 
-  const deletePaths: Record<string, null> = {
-    [`tournaments/${tid}`]: null,
-    [`matches/${tid}`]: null,
-    [`tournamentPlayers/${tid}`]: null,
-    [`playerPrivate/${tid}`]: null,
-    [`schedule/${tid}`]: null,
-    [`teams/${tid}`]: null,
-  };
+/**
+ * 대회와 대회별 하위 노드를 모두 지운다(남은 하위 노드는 같은 ID로 다시 만든 대회에 넘어갈 수 있다).
+ * 실제 대회의 변경 기록(auditLog)은 감사 근거로 남긴다 — DB 규칙이 기록이 남은 ID로 테스터가 대회를 만들지 못하게 막는다.
+ */
+async function removeTournamentData(tid: string, name: unknown, isTest: boolean): Promise<string> {
+  const tourName = typeof name === "string" && name ? name : tid;
+  const deletePaths: Record<string, null> = { [`tournaments/${tid}`]: null };
+  for (const r of TOURNAMENT_CHILD_ROOTS) if (isTest || r !== "auditLog") deletePaths[`${r}/${tid}`] = null;
   await db.ref().update(deletePaths);
-
   return JSON.stringify({ success: true, message: `대회 "${tourName}" 및 관련 데이터(경기, 선수, 스케줄, 팀) 삭제 완료` });
 }

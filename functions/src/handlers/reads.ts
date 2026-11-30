@@ -5,6 +5,8 @@
  * - get_schedule, list_teams
  */
 import { db } from "../db-helpers";
+import { currentTesterScope } from "../lib/actor";
+import { filterRegistry } from "../shared/rules/testMode";
 import { divisionIdOfMatch, divisionsOfParticipant, hasDivisionNodes, listDivisions, matchesOfDivision, resolveDivisionArg } from "../shared/rules/divisions";
 
 type Data = Record<string, unknown>;
@@ -114,16 +116,26 @@ export async function listMatches(tid: string, statusFilter?: string, divisionId
   });
 }
 
+/** 테스터가 부르면 자기 몫(isTest + ownerUid)만, 그 밖에는 전부 (T1) */
+function scopedRegistry(all: Record<string, object>): Record<string, object> {
+  const scope = currentTesterScope();
+  return scope ? filterRegistry(all, scope) : all;
+}
+
 export async function listCourts(): Promise<string> {
   const snap = await db.ref("courts").once("value");
   if (!snap.exists()) return JSON.stringify([]);
-  return JSON.stringify(Object.entries(snap.val()).map(([id, v]) => ({ id, ...(v as object) })));
+  return JSON.stringify(Object.entries(scopedRegistry(snap.val())).map(([id, v]) => ({ id, ...(v as object) })));
 }
 
 export async function listReferees(): Promise<string> {
   const snap = await db.ref("referees").once("value");
   if (!snap.exists()) return JSON.stringify([]);
-  return JSON.stringify(Object.entries(snap.val()).map(([id, v]) => ({ id, ...(v as object) })));
+  // PIN(해시)은 모델·대화에 내보내지 않는다 — 설정 여부만
+  return JSON.stringify(Object.entries(scopedRegistry(snap.val())).map(([id, v]) => {
+    const { pin, ...rest } = v as Record<string, unknown>;
+    return { id, ...rest, hasPin: typeof pin === "string" && pin.length > 0 };
+  }));
 }
 
 export async function getSchedule(tid: string): Promise<string> {

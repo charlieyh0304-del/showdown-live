@@ -142,6 +142,8 @@ export const EXCLUDED_ACTIONS: Array<{ id: string; file: string; anchor: string;
 export const UI_ONLY_HANDLERS: Array<{ file: string; name: string }> = [
   { file: "components/AdminLayout.tsx", name: "handleKeyDown" },
   { file: "components/AdminLayout.tsx", name: "handleSubmit" },
+  // 공개 테스트 시작(T1): 로그인 전 단계라 챗봇이 아직 없다 (서버 startTesterSession)
+  { file: "components/AdminLayout.tsx", name: "handleStart" },
   { file: "components/tournament-create/NumberStepper.tsx", name: "handleCommit" },
   { file: "components/tournament-create/NumberStepper.tsx", name: "handleKeyDown" },
   { file: "pages/AdminHome.tsx", name: "handleKeyDown" },

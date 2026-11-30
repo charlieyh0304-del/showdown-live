@@ -10,6 +10,7 @@ import ErrorBoundary from '@shared/components/ErrorBoundary';
 import Toast from '@shared/components/Toast';
 import ConfirmDialog, { PromptDialog } from '@shared/components/ConfirmDialog';
 import { useRouteAnnouncer } from '@shared/hooks/useRouteAnnouncer';
+import TestModeBanner from '@shared/components/TestModeBanner';
 
 const AdminRoutes = lazy(() => import('../admin/AdminRoutes'));
 const RefereeRoutes = lazy(() => import('../referee/RefereeRoutes'));
@@ -54,6 +55,8 @@ function AppContent() {
       </div>
 
       <div className="min-h-screen bg-black text-white flex flex-col items-center">
+        {/* 공개 테스트 중이면 모든 화면에 안내 (T1, config/testMode) */}
+        <TestModeBanner />
         <div className="w-full max-w-5xl mx-auto flex-1 flex flex-col">
           <OfflineIndicator />
           <ConnectionStatus />
