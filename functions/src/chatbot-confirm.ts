@@ -17,6 +17,8 @@ import { planMatchUpdate } from "./lib/match-update";
 import { rulesLayerUpdate } from "./lib/rules-update";
 import { dryRunAdvancement, impactText, matchLabel, setsText, winnerName } from "./lib/admin-preview";
 import { durationOf, planMatchOutcome, planMatchResult, rescheduleTarget, scheduleIssueText } from "./lib/admin-plan";
+import { changePreview, generatePreview, loadScheduleData, planDelay, planGenerate, planShift, planSwap } from "./lib/schedule-ops";
+import { localDateTime } from "./shared/rules/scheduleEngine";
 
 type Data = Record<string, unknown>;
 export type Getter = (path: string) => Promise<unknown>;
@@ -28,7 +30,7 @@ export const CONFIRMABLE_TOOLS: readonly string[] = [
   "set_final_place", "update_tournament", "update_rules", "define_stage_flow", "set_bracket_slot", "reschedule_match",
   "move_group_member", "draw_random_teams", "submit_lineup", "delete_tournament", "delete_match", "delete_player",
   "delete_team", "delete_court", "delete_referee", "reset_schedule", "generate_schedule", "shift_schedule",
-  "move_matches_to_court", "run_full_simulation", "remove_division",
+  "move_matches_to_court", "run_full_simulation", "remove_division", "swap_matches", "recompute_schedule",
 ];
 
 export interface Confirmation {
@@ -75,6 +77,8 @@ export async function confirmationFor(name: string, input: Data, get: Getter): P
   };
   const matches = async () => (tid ? asMap(await g(`matches/${tid}`)) : {});
   const mid = str(input.matchId);
+  const g_ = (p: string) => g(p);
+  const today = () => localDateTime(Date.now()).date;
 
   switch (name) {
     case "record_match_result": {
@@ -233,16 +237,30 @@ export async function confirmationFor(name: string, input: Data, get: Getter): P
       const n = Object.values(await matches()).filter(m => m.scheduledDate || m.scheduledTime || m.courtId).length;
       return { preview: `경기 ${n}개의 날짜·시간·코트와 일정표를 모두 지웁니다.` };
     }
+    // 일정 엔진 (M1e): 도구와 같은 계획 함수(lib/schedule-ops)로 미리보기
     case "generate_schedule": {
-      if (input.onlyUnassigned === true) return null;
-      const n = Object.values(await matches()).filter(m => m.scheduledDate && (m.status === "pending" || m.status === "in_progress")).length;
-      return n > 0 ? { preview: `이미 일정이 있는 경기 ${n}개의 일정을 새로 정합니다(덮어쓰기).` } : null;
+      if (!tid) return null;
+      const g = planGenerate(await loadScheduleData(tid, g_), input, today());
+      return "error" in g ? null : (p => (p ? { preview: p } : null))(generatePreview(g));
     }
     case "shift_schedule": {
-      const ids = new Set(toList<unknown>(input.matchIds).map(str));
-      const n = Object.entries(await matches()).filter(([id, m]) => m.scheduledTime && (!ids.size || ids.has(id)) && (!input.courtId || m.courtId === input.courtId)).length;
+      if (!tid) return null;
+      const p = planShift(await loadScheduleData(tid, g_), input, today());
+      if ("error" in p || p.errors.length > 0) return null; // 도구가 오류를 알린다
       const min = Number(input.shiftMinutes) || 0;
-      return { preview: `경기 ${n}개를 ${Math.abs(min)}분 ${min >= 0 ? "뒤로" : "앞으로"} 옮깁니다.` };
+      return { preview: `경기 ${p.changes.length}개를 ${Math.abs(min)}분 ${min >= 0 ? "뒤로" : "앞으로"} 옮깁니다. ${changePreview("바뀌는 경기", p)}` };
+    }
+    case "swap_matches": {
+      if (!tid) return null;
+      const p = planSwap(await loadScheduleData(tid, g_), input, today());
+      if ("error" in p || p.errors.length > 0 || p.warnings.length === 0) return null;
+      return { preview: `${changePreview("맞바꾸기", p)} 그래도 맞바꿀까요?` };
+    }
+    case "recompute_schedule": {
+      if (!tid) return null;
+      const p = planDelay(await loadScheduleData(tid, g_), input, today(), Date.now());
+      if ("error" in p || p.changes.length === 0) return null;
+      return { preview: `${p.delays.length ? `지연: ${p.delays.join(", ")}. ` : ""}남은 경기 ${p.changes.length}개를 다시 놓습니다(시작한 경기·고정 경기는 그대로, 원래 순서 유지). ${changePreview("바뀌는 경기", p)}` };
     }
     case "move_matches_to_court": {
       const n = Object.values(await matches()).filter(m => m.courtId === input.fromCourtId).length;

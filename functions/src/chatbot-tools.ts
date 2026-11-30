@@ -13,6 +13,7 @@ import { createTournament, updateTournament, updateRules, deleteTournament } fro
 import { addMatch, updateMatch, deleteMatch } from "./handlers/matches";
 import { addPlayersBulk, deletePlayer } from "./handlers/players";
 import { generateRoundRobin, shiftSchedule, moveMatchesToCourt, generateSchedule } from "./handlers/schedule";
+import { explainScheduleTool, pinMatch, recomputeSchedule, setScheduleConfig, swapMatches } from "./handlers/schedule-engine";
 import { setupRandomTeamLeague } from "./handlers/setup-random";
 import { setupFullTournament } from "./handlers/setup-full";
 import { simulateMatches } from "./handlers/simulate";
@@ -365,21 +366,64 @@ export const TOOL_DEFINITIONS: Tool[] = [
   // --- Write: Schedule ---
   {
     name: "generate_schedule",
-    description: "고급 스케줄 자동 생성. 선수 최소 휴식은 앞 경기 종료(시작+경기 시간)부터 다음 경기 시작까지이며 기본은 대회 규칙(schedule.minRestMinutes, 기본 30분, 단계별)이다. 단체전은 팀원 전원에 적용. 대진 경기는 원천 경기(sourceMatch) 종료 + 휴식 이후에 배정. 점심시간 제외(breakStart/End), 일일 마감(endTime)+다음날(nextDayStartTime), 미배정만(onlyUnassigned), 스테이지 필터(stageFilter).",
+    description: "일정 자동 배정(관리자 일정 탭 '자동 배정'과 같은 일정 엔진). 날짜×테이블×시간칸에 경기를 놓는다: 같은 테이블 같은 시간 1경기, 같은 사람(여러 부·팀원 포함) 겹침 금지, 휴식은 앞 경기 종료→다음 경기 시작(대회→부→단계 규칙 schedule.minRestMinutes, 기본 30분), 선행 경기 종료+휴식 이후, 원천 단계(예선) 마지막 경기+stageGapMinutes 이후, 점심·하루 마감·테이블 가용 시간 밖 금지, 설정 날짜를 넘기지 않음(못 놓으면 unscheduled에 이유). 칸 길이는 규칙(schedule.matchMinutesIndividual/Team, lateRoundFrom+lateRoundMinutes) → intervalMinutes. 고정(pin_match)·시작한 경기는 옮기지 않음. 날짜·휴식·테이블은 days로 주거나(저장하려면 set_schedule_config) 옛 입력(scheduleDate·startTime·endTime·breakStart/End·nextDayStartTime·dayCount). 결과에 경기마다 배정 이유(scheduleDetail). 기존 자리를 옮기면 미리보기 후 확인.",
     input_schema: {
       type: "object" as const,
       properties: {
         tournamentId: { type: "string" },
+        days: { type: "array", items: { type: "object", properties: { date: { type: "string" }, start: { type: "string" }, end: { type: "string" }, breaks: { type: "array", items: { type: "object", properties: { start: { type: "string" }, end: { type: "string" }, label: { type: "string" } } } }, courtIds: { type: "array", items: { type: "string" } }, courtWindows: { type: "object", description: "테이블 ID → {start, end} 그 테이블을 쓰는 시간" } } }, description: "경기 날짜 목록 [{date:'YYYY-MM-DD', start:'HH:MM', end:'HH:MM', breaks?, courtIds?(그날 쓰는 테이블), courtWindows?}]. 없으면 저장된 설정 또는 아래 옛 입력" },
         startTime: { type: "string", description: "HH:MM (기본 09:00)" },
         endTime: { type: "string", description: "HH:MM (기본 19:00)" },
-        intervalMinutes: { type: "number", description: "경기 시간(분) = 같은 코트 다음 경기까지 간격 (기본 30분)" },
-        minRestMinutes: { type: "number", description: "이번 배정에만 쓰는 최소 휴식(분): 앞 경기 종료 → 다음 경기 시작. 지정하지 않으면 대회 규칙(기본 30분, 단계별)" },
+        intervalMinutes: { type: "number", description: "기본 칸 길이(분, 규칙에 칸 길이가 없을 때)" },
+        teamMinutes: { type: "number", description: "단체전 기본 칸 길이(분)" },
+        bufferMinutes: { type: "number", description: "같은 테이블 다음 경기까지 비우는 시간(분)" },
+        minRestMinutes: { type: "number", description: "이번 배정에만 쓰는 최소 휴식(분): 앞 경기 종료 → 다음 경기 시작. 지정하지 않으면 대회 규칙(기본 30분, 부·단계별)" },
         scheduleDate: { type: "string", description: "YYYY-MM-DD 시작 날짜" },
-        nextDayStartTime: { type: "string", description: "다음날 시작 시간 HH:MM (기본 09:00)" },
+        scheduleDates: { type: "array", items: { type: "string" }, description: "경기 날짜 목록 (days 대신)" },
+        dayCount: { type: "number", description: "날짜 목록이 없을 때 시작 날짜부터 며칠 (기본: 대회 기간 또는 3일)" },
+        nextDayStartTime: { type: "string", description: "다음날 시작 시간 HH:MM (기본 startTime)" },
         breakStart: { type: "string", description: "휴식 시작 HH:MM (예: 12:00 점심)" },
         breakEnd: { type: "string", description: "휴식 종료 HH:MM (예: 13:00)" },
+        featuredCourtId: { type: "string", description: "결승을 놓을 테이블 ID" },
+        finalsSimultaneous: { type: "boolean", description: "결승과 3·4위전을 같은 시각에" },
+        finalsLast: { type: "boolean", description: "결승·3·4위전은 그날 다른 경기 뒤 (기본 true)" },
         stageFilter: { type: "string", description: "stageId 필터 (예선/본선 구분, 선택)" },
-        onlyUnassigned: { type: "boolean", description: "미배정 경기만 (기본 false)" },
+        onlyUnassigned: { type: "boolean", description: "미배정 경기만 (기본 false = 고정·시작 안 한 경기 모두 다시)" },
+      },
+      required: ["tournamentId"],
+    },
+  },
+  {
+    name: "swap_matches",
+    description: "두 경기의 날짜·시간·테이블을 맞바꾼다(관리자 일정 표 '맞바꾸기'). 같은 사람이 같은 시간 두 경기가 되면 거절, 휴식 부족·선행 경기 미완료·테이블 겹침은 경고 미리보기 후 확인.",
+    input_schema: { type: "object" as const, properties: { tournamentId: { type: "string" }, matchId: { type: "string" }, otherMatchId: { type: "string" } }, required: ["tournamentId", "matchId", "otherMatchId"] },
+  },
+  {
+    name: "pin_match",
+    description: "경기 일정 고정/해제(관리자 일정 표 '고정'). 고정한 경기는 자동 배정·지연 재조정이 옮기지 않는다. pinned 기본 true.",
+    input_schema: { type: "object" as const, properties: { tournamentId: { type: "string" }, matchId: { type: "string" }, matchIds: { type: "array", items: { type: "string" } }, pinned: { type: "boolean" } }, required: ["tournamentId"] },
+  },
+  {
+    name: "recompute_schedule",
+    description: "지연 재조정(관리자 일정 탭 '남은 경기 다시 계산'): 심판 시작 기록·끝난 시각으로 테이블별 지연을 계산하고, 시작 안 한·고정 안 한 경기를 원래 순서·테이블을 지키며 지금 이후로 다시 놓는다. 원래 시각보다 앞당기지 않고, 시작한 경기는 절대 옮기지 않는다. 미리보기(바뀌는 경기와 이유) 후 확인. now(YYYY-MM-DD HH:MM)는 기준 시각(기본 지금).",
+    input_schema: { type: "object" as const, properties: { tournamentId: { type: "string" }, now: { type: "string" } }, required: ["tournamentId"] },
+  },
+  {
+    name: "explain_schedule",
+    description: "일정 설명(읽기): matchId를 주면 그 경기의 자리·칸 길이·휴식, 걸린 문제(겹침·휴식 부족·선행 경기·휴식 시간·테이블 시간), 가장 이른 가능 자리와 그 이유, 예상 지연. 없으면 날짜·문제 목록·테이블별 지금/다음 경기·지연.",
+    input_schema: { type: "object" as const, properties: { tournamentId: { type: "string" }, matchId: { type: "string" }, now: { type: "string" } }, required: ["tournamentId"] },
+  },
+  {
+    name: "set_schedule_config",
+    description: "일정 설정 저장(관리자 일정 탭 '일정 설정 저장'): days [{date, start, end, breaks?[{start,end,label}], courtIds?, courtWindows?{테이블ID:{start,end}}}], defaultMinutes {individual, team}, bufferMinutes, featuredCourtId, finalsSimultaneous, finalsLast, keepGroupOnCourt, maxDayMinutes(IBSA 660), simultaneous [[경기ID,…]]. 단계·라운드별 칸 길이와 단계 간격은 update_rules의 schedule(matchMinutesIndividual/Team, lateRoundFrom, lateRoundMinutes, stageGapMinutes).",
+    input_schema: {
+      type: "object" as const,
+      properties: {
+        tournamentId: { type: "string" },
+        days: { type: "array", items: { type: "object" } },
+        defaultMinutes: { type: "object", properties: { individual: { type: "number" }, team: { type: "number" } } },
+        bufferMinutes: { type: "number" }, featuredCourtId: { type: "string" }, finalsSimultaneous: { type: "boolean" }, finalsLast: { type: "boolean" },
+        keepGroupOnCourt: { type: "boolean" }, maxDayMinutes: { type: "number" }, simultaneous: { type: "array", items: { type: "array", items: { type: "string" } } },
       },
       required: ["tournamentId"],
     },
@@ -509,7 +553,7 @@ export const TOOL_DEFINITIONS: Tool[] = [
   },
   {
     name: "shift_schedule",
-    description: "스케줄 일괄 시간 이동(분). 양수=뒤로, 음수=앞으로. courtId로 특정 코트만 가능. 자정 넘으면 날짜 자동 변경.",
+    description: "일괄 시간 이동(분, 관리자 일정 탭 '일괄 이동'). 양수=뒤로, 음수=앞으로. date·courtId·afterTime(HH:MM 이후 시작)·matchIds로 좁힌다(예: 2번 테이블 14:00 이후 20분 뒤로). 시작했거나 끝난 경기는 옮기지 않는다. 자정을 넘으면 날짜가 바뀐다. 같은 시간 겹침이 생기면 거절.",
     input_schema: {
       type: "object" as const,
       properties: {
@@ -517,6 +561,8 @@ export const TOOL_DEFINITIONS: Tool[] = [
         shiftMinutes: { type: "number", description: "이동할 분 (양수=뒤로, 음수=앞으로)" },
         matchIds: { type: "array", items: { type: "string" }, description: "특정 경기만 (비어있으면 전체)" },
         courtId: { type: "string", description: "특정 코트만 (선택)" },
+        date: { type: "string", description: "YYYY-MM-DD 그날만 (선택)" },
+        afterTime: { type: "string", description: "HH:MM 이후 시작하는 경기만 (선택)" },
       },
       required: ["tournamentId", "shiftMinutes"],
     },
@@ -1284,6 +1330,12 @@ export async function executeTool(
       case "set_bracket_slot": return await setBracketSlot(input);
       case "move_group_member": return await moveGroupMemberTool(input);
       case "reschedule_match": return await rescheduleMatch(input);
+      // ===== 일정 엔진 (M1e) =====
+      case "swap_matches": return await swapMatches(input);
+      case "pin_match": return await pinMatch(input);
+      case "recompute_schedule": return await recomputeSchedule(input);
+      case "explain_schedule": return await explainScheduleTool(input);
+      case "set_schedule_config": return await setScheduleConfig(input);
       case "set_top_seeds": return await setTopSeeds(input);
       case "set_player_birth_year": return await setPlayerBirthYear(input);
       case "import_global_players": return await importGlobalPlayers(input);

@@ -84,11 +84,23 @@ export const ADMIN_ACTIONS: AdminAction[] = [
   { id: "flow.dnp", file: `${TD}flow/FinalPlacesPanel.tsx`, anchor: "const setDnp", label: "불참(DNP) 표시/해제", tools: ["set_final_place"] },
 
   // 일정 탭
-  { id: "schedule.generate", file: `${TD}ScheduleTab.tsx`, anchor: "const generateSchedule", label: "일정 자동 생성(점심·다음날·미배정만)", tools: ["generate_schedule"] },
+  { id: "schedule.generate", file: `${TD}ScheduleTab.tsx`, anchor: "const generateSchedule", label: "일정 자동 배정(일정 엔진: 날짜·휴식·테이블·칸 길이, 고정 유지, 미배정만, 배정 이유)", tools: ["generate_schedule"] },
   { id: "schedule.manual_edit", file: `${TD}ScheduleTab.tsx`, anchor: "handleSaveManualEdit", label: "경기 하나 날짜·시간·코트 바꾸기(같은 시각 겹침 차단)", tools: ["reschedule_match"] },
   { id: "schedule.shift", file: `${TD}ScheduleTab.tsx`, anchor: "shiftConfirm", label: "일괄 시간 이동", tools: ["shift_schedule"] },
   { id: "schedule.court_move", file: `${TD}ScheduleTab.tsx`, anchor: "courtMoveConfirm", label: "코트 경기 일괄 이동", tools: ["move_matches_to_court"] },
   { id: "schedule.reset", file: `${TD}ScheduleTab.tsx`, anchor: "handleResetSchedule", label: "일정 초기화", tools: ["reset_schedule"] },
+  // 일정 엔진 (M1e): 일정 설정·표 편집·지연
+  { id: "schedule.config_save", file: `${TD}ScheduleTab.tsx`, anchor: "handleSaveConfig", label: "일정 설정 저장(날짜·시작·마감·휴식·테이블·기본 칸 길이·결승 테이블·동시 진행)", tools: ["set_schedule_config"] },
+  { id: "schedule.bulk_shift", file: `${TD}ScheduleTab.tsx`, anchor: "handleBulkShift", label: "일괄 이동(날짜·테이블·시각 이후, 시작한 경기 제외)", tools: ["shift_schedule"] },
+  { id: "schedule.court_move_atomic", file: `${TD}ScheduleTab.tsx`, anchor: "handleCourtMove", label: "테이블 경기 일괄 이동", tools: ["move_matches_to_court"] },
+  { id: "schedule.undo", file: `${TD}ScheduleTab.tsx`, anchor: "handleUndo", label: "마지막 일정 변경 되돌리기(이전 자리로 다시 옮기기)", tools: ["reschedule_match", "swap_matches", "pin_match"] },
+  { id: "schedule.grid_move", file: `${TD}schedule/ScheduleGridEditor.tsx`, anchor: "handleMoveMatch", label: "일정 표에서 경기 옮기기(날짜·테이블·시각, 옮긴 뒤 고정)", tools: ["reschedule_match", "pin_match"] },
+  { id: "schedule.grid_unassign", file: `${TD}schedule/ScheduleGridEditor.tsx`, anchor: "handleUnassignMatch", label: "경기 일정 비우기", tools: ["reschedule_match"] },
+  { id: "schedule.grid_swap", file: `${TD}schedule/ScheduleGridEditor.tsx`, anchor: "handleSwapMatch", label: "두 경기 자리 맞바꾸기", tools: ["swap_matches"] },
+  { id: "schedule.grid_pin", file: `${TD}schedule/ScheduleGridEditor.tsx`, anchor: "handleTogglePin", label: "경기 고정/해제", tools: ["pin_match"] },
+  { id: "schedule.delay_recompute", file: `${TD}schedule/ScheduleGridEditor.tsx`, anchor: "handleRecompute", label: "지연 보기·남은 경기 다시 계산", tools: ["recompute_schedule", "explain_schedule"] },
+  { id: "schedule.grid_undo", file: `${TD}schedule/ScheduleGridEditor.tsx`, anchor: "handleUndoChange", label: "일정 표 되돌리기 버튼", tools: ["reschedule_match", "swap_matches"] },
+  { id: "schedule.conflicts", file: `${TD}schedule/ScheduleGridEditor.tsx`, anchor: "summaryTitle", label: "충돌·경고 요약·배정 이유 보기", tools: ["explain_schedule"] },
 
   // 진행 현황 탭
   { id: "status.start_pause_resume_complete", file: `${TD}StatusTab.tsx`, anchor: "handleStatusChange", label: "대회 시작·일시정지·재개·완료", tools: ["update_tournament"] },

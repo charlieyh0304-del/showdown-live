@@ -226,6 +226,12 @@ describe("confirmationFor policy: every confirmable tool (table)", () => {
     ((d.tournaments as Data).t as Data).divisions = { default: { name: "남자부", order: 0, entries: { a: true, b: true } }, dw: { name: "여자부", order: 1, entries: { c: true } } };
     return d;
   };
+  // 일정 맞바꾸기용: A vs E 11:40 2코트 (g1과 바꾸면 C의 휴식이 10분)
+  const withH1 = (): Data => {
+    const d = full();
+    ((d.matches as Data).t as Data).h1 = { type: "individual", status: "pending", player1Id: "a", player2Id: "e", player1Name: "A", player2Name: "E", scheduledDate: "2026-12-01", scheduledTime: "11:40", courtId: "c2" };
+    return d;
+  };
   const rows: Row[] = [
     { tool: "record_match_result", needs: correction, contains: "결과 정정", none: { ...correction, reason: "" } },
     { tool: "record_match_outcome", needs: { tournamentId: "t", matchId: "f1", kind: "forfeit", reason: "불참", winnerName: "A" }, contains: "부전승", none: { tournamentId: "t", matchId: "nope", kind: "forfeit", reason: "x" } },
@@ -252,6 +258,8 @@ describe("confirmationFor policy: every confirmable tool (table)", () => {
     { tool: "shift_schedule", needs: { tournamentId: "t", shiftMinutes: 30 }, contains: "30분 뒤로" },
     { tool: "move_matches_to_court", needs: { tournamentId: "t", fromCourtId: "c1", toCourtId: "c2", toCourtName: "2코트" }, contains: "경기 2개" },
     { tool: "run_full_simulation", needs: { tournamentId: "t" }, contains: "이미 결과가 1개", noneTree: fresh, none: { tournamentId: "t" } },
+    { tool: "swap_matches", needs: { tournamentId: "t", matchId: "g1", otherMatchId: "h1" }, tree: withH1, contains: "휴식 부족", none: { tournamentId: "t", matchId: "g1", otherMatchId: "nope" }, noneTree: withH1 },
+    { tool: "recompute_schedule", needs: { tournamentId: "t", now: "2026-12-01 10:20" }, contains: "남은 경기 2개", none: { tournamentId: "t", now: "2026-11-30 08:00" } },
     { tool: "remove_division", needs: { tournamentId: "t", divisionId: "dw" }, tree: divided, contains: "여자부", noneTree: full, none: { tournamentId: "t", divisionId: "default" } },
   ];
 

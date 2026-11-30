@@ -23,7 +23,7 @@ export const DIVISION_REQUIRED_TOOLS: readonly string[] = [
 
 /** divisionId를 받지만 없으면 대회 전체(모든 부)로 하는 도구 */
 export const DIVISION_OPTIONAL_TOOLS: readonly string[] = [
-  "get_tournament_rankings", "list_matches", "list_players", "generate_next_stage", "generate_schedule",
+  "get_tournament_rankings", "list_matches", "list_players", "generate_next_stage", "generate_schedule", "shift_schedule",
   "update_rules", "update_tournament",
 ];
 

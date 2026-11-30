@@ -1152,6 +1152,11 @@ export default function CompetitionRulesEditor({
       <fieldset className="card space-y-4">
         <legend className="text-xl font-bold">{t('admin.rulesEditor.schedule.legend')}</legend>
         {renderNumber({ path: "schedule.minRestMinutes", label: t('admin.rulesEditor.schedule.minRest'), help: t('admin.rulesEditor.schedule.minRestHelp'), min: 0, max: 600 })}
+        {renderNumber({ path: "schedule.matchMinutesIndividual", label: t('admin.rulesEditor.schedule.matchMinutesIndividual'), help: t('admin.rulesEditor.schedule.matchMinutesHelp'), min: 0, max: 600 })}
+        {renderNumber({ path: "schedule.matchMinutesTeam", label: t('admin.rulesEditor.schedule.matchMinutesTeam'), help: t('admin.rulesEditor.schedule.matchMinutesHelp'), min: 0, max: 600 })}
+        {renderNumber({ path: "schedule.lateRoundFrom", label: t('admin.rulesEditor.schedule.lateRoundFrom'), help: t('admin.rulesEditor.schedule.lateRoundFromHelp'), min: 0, max: 512 })}
+        {renderNumber({ path: "schedule.lateRoundMinutes", label: t('admin.rulesEditor.schedule.lateRoundMinutes'), help: t('admin.rulesEditor.schedule.matchMinutesHelp'), min: 0, max: 600 })}
+        {renderNumber({ path: "schedule.stageGapMinutes", label: t('admin.rulesEditor.schedule.stageGap'), help: t('admin.rulesEditor.schedule.stageGapHelp'), min: 0, max: 600 })}
       </fieldset>
 
       {footer}

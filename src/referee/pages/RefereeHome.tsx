@@ -7,6 +7,7 @@ import { flowGroupLabel } from '@shared/utils/flowText';
 import { hasUndecidedParticipant } from '@shared/utils/bracketSkeleton';
 import { divisionIdOfMatch, divisionView, hasDivisionNodes, matchDivisionName } from '@shared/rules/divisions';
 import type { Match, MatchStatus } from '@shared/types';
+import NextOnTables from '@shared/components/NextOnTables';
 
 const STATUS_COLORS: Record<MatchStatus, string> = {
   in_progress: 'bg-green-700 text-green-100',
@@ -115,6 +116,9 @@ export default function RefereeHome() {
   return (
     <div className="p-4 max-w-2xl mx-auto">
       <h1 className="text-2xl font-bold text-yellow-400 mb-4 text-center">{t('referee.home.title')}</h1>
+
+      {/* 테이블별 지금·다음 경기와 지연 (관리자 일정 표와 같은 계산, M1e) */}
+      <NextOnTables matches={matches} tournament={tournament} />
 
       {/* Active match recovery prompt */}
       {recoveryMatch && (

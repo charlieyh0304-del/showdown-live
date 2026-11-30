@@ -14,6 +14,7 @@ import BracketTab from '../components/tournament/BracketTab';
 import PlayersTab from '../components/tournament/PlayersTab';
 import RefereesTab from '../components/tournament/RefereesTab';
 import LiveSection from '../components/sections/LiveSection';
+import NextOnTables from '@shared/components/NextOnTables';
 import ScheduleSection from '../components/sections/ScheduleSection';
 import StandingsSection from '../components/sections/StandingsSection';
 import NextSection from '../components/sections/NextSection';
@@ -145,6 +146,7 @@ export default function TournamentView() {
       <>
         <h2 id="section-title" {...headingProps(sectionLabel(s))}>{sectionLabel(s)}</h2>
         {s === 'live' && <LiveSection rows={rows} matches={matches} now={now} tournament={tournament} tournamentId={id} slotLabel={slotLabel} isFavorite={isFavorite} toggleFavorite={toggleFavorite} navigate={navigate} />}
+        {s === 'schedule' && <NextOnTables matches={allMatches} tournament={tournament} headingLevel={3} />}
         {s === 'schedule' && <ScheduleSection rows={rows} tournament={tournament} tournamentId={id} slotLabel={slotLabel} favoriteIds={favoriteIds} />}
         {/* 순위표·대진은 부마다 따로 (부 보기: 그 부의 단계·규칙). '전체'면 부마다 제목을 달아 차례로 보인다. */}
         {(s === 'standings' || s === 'bracket') && divisionSlices(tournament, allMatches, division, divisions).map(slice => {

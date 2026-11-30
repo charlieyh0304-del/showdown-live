@@ -343,6 +343,16 @@ export interface RetirementRules {
 export interface ScheduleRules {
   /** 선수 최소 휴식(분). 앞 경기 *종료*부터 다음 경기 *시작*까지로 잰다(시작~시작 아님, docs/05 B6). */
   minRestMinutes: number;
+  /** 개인 경기 한 칸 길이(분, M1e). 0 = 일정 설정(scheduleConfig)의 기본값 */
+  matchMinutesIndividual: number;
+  /** 단체 경기 한 칸 길이(분). 0 = 일정 설정의 기본값 */
+  matchMinutesTeam: number;
+  /** 토너먼트 라운드 인원이 이 값 이하인 경기부터 lateRoundMinutes를 쓴다 (4 = 4강·결승·3/4위전). 0 = 끔 */
+  lateRoundFrom: number;
+  /** lateRoundFrom 이후 경기 한 칸 길이(분, 예: 4강부터 5세트 50분). 0 = 끔 */
+  lateRoundMinutes: number;
+  /** 이 단계 경기는 원천 단계(앞 조별 예선 등)의 마지막 경기가 끝나고 이 시간(분)이 지나야 시작한다 (예: 예선 끝나고 5분 뒤 16강) */
+  stageGapMinutes: number;
 }
 
 /** 순위결정전(5~8위전, 순위 결정전 리그 등. 3/4위전 제외) 점수 규칙. 비면 그 경기의 스테이지 규칙을 쓴다. */
@@ -492,7 +502,7 @@ export const DEFAULT_COMPETITION_RULES: CompetitionRules = {
   qualification: { perGroup: 2, wildcards: 0, avoidSameGroupFirstRound: true },
   retirement: { mode: 'keep_played' },
   dnp: { groupPolicy: 'forfeit' },
-  schedule: { minRestMinutes: 30 },
+  schedule: { minRestMinutes: 30, matchMinutesIndividual: 0, matchMinutesTeam: 0, lateRoundFrom: 0, lateRoundMinutes: 0, stageGapMinutes: 0 },
   teamComposition: DEFAULT_TEAM_COMPOSITION,
   ibsaSanctioned: false,
   tiebreakDecisions: {},
@@ -797,6 +807,11 @@ export function applyRulesLayer(base: CompetitionRules, layer: unknown): Competi
   if (isObject(layer.schedule)) {
     const rest = finiteNum(layer.schedule.minRestMinutes);
     if (rest !== undefined && rest >= 0) out.schedule.minRestMinutes = rest;
+    // 경기 길이·단계 간격 (M1e): 0 이상 정수 분. 0 = 끔(상위 층의 값을 지운다)
+    for (const k of ['matchMinutesIndividual', 'matchMinutesTeam', 'lateRoundFrom', 'lateRoundMinutes', 'stageGapMinutes'] as const) {
+      const v = finiteNum(layer.schedule[k]);
+      if (v !== undefined && v >= 0 && v <= 1440) out.schedule[k] = Math.floor(v);
+    }
   }
   if (isObject(layer.teamComposition)) {
     out.teamComposition = applyTeamCompositionLayer(out.teamComposition, layer.teamComposition);

@@ -193,7 +193,7 @@ export const chatbot = onRequest(
     const actions: Array<{ tool: string; input: Record<string, unknown>; result: string }> = [];
 
     // Role-based tool filtering
-    const READ_ONLY_TOOLS = new Set(["list_tournaments", "get_tournament", "list_players", "list_matches", "list_courts", "list_referees", "get_schedule", "list_teams", "get_tournament_rankings"]);
+    const READ_ONLY_TOOLS = new Set(["list_tournaments", "get_tournament", "list_players", "list_matches", "list_courts", "list_referees", "get_schedule", "list_teams", "get_tournament_rankings", "explain_schedule"]);
     // (READ_ONLY_TOOLS: 심판·관람자에게 보이는 도구. 쓰기 여부 판정은 chatbot-safety READ_TOOLS)
     const availableTools = role === "admin"
       ? [...TOOL_DEFINITIONS, APPLY_TOOL_DEFINITION]

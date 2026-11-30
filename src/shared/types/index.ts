@@ -8,6 +8,7 @@ export type { RosterEntry, StaffEntry, StaffRole, TeamLineup, VisualClass } from
 export type { FlowGroup, FlowOverride, SourceRef, StageFlow } from '../rules/progression';
 export type { DivisionEligibility, DivisionGender, DivisionInfo, DivisionKind, DivisionNode } from '../rules/divisions';
 import type { DivisionNode } from '../rules/divisions';
+import type { StoredScheduleConfig } from '../rules/scheduleEngine';
 
 // ===== 대회 유형 =====
 export type TournamentType = 'individual' | 'team' | 'randomTeamLeague';
@@ -220,6 +221,8 @@ export interface Tournament {
   date: string;
   endDate?: string;
   scheduleDates?: string[];
+  /** 일정 설정 (M1e, shared/rules/scheduleEngine StoredScheduleConfig): 날짜·시작·마감·휴식·테이블·기본 칸 길이 */
+  scheduleConfig?: StoredScheduleConfig;
   groupId?: string;
   groupName?: string;
   type: TournamentType;
@@ -553,6 +556,12 @@ export interface Match {
   /** 진출 트리거가 만든 자동 부전승(한쪽이 BYE로 영구히 빈 경기) */
   autoWalkover?: boolean;
   appliedScoringRules?: ScoringRules;
+  /** 일정 고정 (M1e): 자동 배정·지연 재조정이 옮기지 않는다 (null = Firebase에서 지움) */
+  schedulePinned?: boolean | null;
+  /** 이 경기 한 칸 길이(분, M1e). 없으면 규칙 schedule.* → 일정 설정 기본값 */
+  expectedMinutes?: number;
+  /** 끝난 시각(ms). 없으면 끝난 경기의 updatedAt으로 지연을 계산한다 */
+  completedAt?: number;
   createdAt: number;
   updatedAt?: number;
 }

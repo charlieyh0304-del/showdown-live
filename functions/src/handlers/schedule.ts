@@ -1,15 +1,15 @@
 /**
- * 스케줄 관련 핸들러: generate_round_robin, shift_schedule, move_matches_to_court
+ * 스케줄 관련 핸들러: generate_round_robin, generate_schedule, shift_schedule, move_matches_to_court
  */
-import { db, asString, asNumber, asBoolean } from "../db-helpers";
-import {
-  parseTimeToMinutes,
-  shiftTime as shiftTimePure,
-} from "../lib/schedule-time";
-import { allocateSchedule, type ScheduleCourt, type RawMatch } from "../lib/schedule-allocation";
-import { teamMemberMap } from "../shared/rules/scheduling";
+import { db, asString, asNumber } from "../db-helpers";
 import { divisionScope } from "../lib/division-scope";
-import { divisionIdOfMatch, hasDivisionNodes } from "../shared/rules/divisions";
+import { loadScheduleData, planGenerate, planShift, planSummary, writeFor } from "../lib/schedule-ops";
+import { localDateTime } from "../shared/rules/scheduleEngine";
+
+/** DB 경로 읽기 (일정 엔진 계획용) */
+export const readPath = async (path: string): Promise<unknown> => (await db.ref(path).once("value")).val();
+/** 대회 시간대(기본 Asia/Seoul)의 오늘 — toISOString(UTC) 날짜를 쓰지 않는다 (docs/05 §3.7) */
+export const todayLocal = (): string => localDateTime(Date.now()).date;
 
 export async function generateRoundRobin(input: Record<string, unknown>): Promise<string> {
   const tid = asString(input.tournamentId);
@@ -129,190 +129,46 @@ export async function generateRoundRobin(input: Record<string, unknown>): Promis
   return JSON.stringify({ success: true, count: matches.length, type: isTeamTour ? "team" : "individual", message: `${matches.length}경기 ${isTeamTour ? "팀" : "개인"}전 라운드로빈 생성 완료` });
 }
 
+/** 일괄 시간 이동 (M1e): 날짜·코트·시각 이후·부·경기 목록으로 좁히고, 시작한 경기는 옮기지 않는다. 경기와 일정표를 한 번에 쓴다. */
 export async function shiftSchedule(input: Record<string, unknown>): Promise<string> {
   const tid = asString(input.tournamentId);
+  const d = await loadScheduleData(tid, readPath);
+  if (Object.keys(d.matches).length === 0) return JSON.stringify({ error: "경기가 없습니다." });
+  const p = planShift(d, input, todayLocal());
+  if ("error" in p) return JSON.stringify({ error: p.error });
+  if (p.errors.length > 0) return JSON.stringify({ error: `옮기면 같은 시간에 같은 선수가 두 경기에 나갑니다: ${p.errors.join(" ")}`, code: "same_time" });
+  const updates = writeFor(d, p.cfg, p.ms, p.changes);
+  if (Object.keys(updates).length > 0) await db.ref().update(updates);
   const shift = asNumber(input.shiftMinutes);
-  const matchIds = input.matchIds as string[] | undefined;
-  const courtId = input.courtId as string | undefined;
-
-  const matchesSnap = await db.ref(`matches/${tid}`).once("value");
-  if (!matchesSnap.exists()) return JSON.stringify({ error: "경기가 없습니다." });
-
-  const shiftTime = shiftTimePure;
-
-  const shiftBulk: Record<string, unknown> = {};
-  let count = 0;
-  const allMatches = matchesSnap.val() as Record<string, Record<string, unknown>>;
-  for (const [mid, match] of Object.entries(allMatches)) {
-    if (!match.scheduledTime) continue;
-    if (matchIds && matchIds.length > 0 && !matchIds.includes(mid)) continue;
-    if (courtId && match.courtId !== courtId) continue;
-
-    const result = shiftTime(asString(match.scheduledTime), match.scheduledDate as string | undefined, shift);
-    shiftBulk[`matches/${tid}/${mid}/scheduledTime`] = result.time;
-    if (result.date) shiftBulk[`matches/${tid}/${mid}/scheduledDate`] = result.date;
-    count++;
-  }
-
-  const schedSnap = await db.ref(`schedule/${tid}`).once("value");
-  if (schedSnap.exists()) {
-    for (const [sid, slot] of Object.entries(schedSnap.val() as Record<string, Record<string, unknown>>)) {
-      if (!slot.scheduledTime) continue;
-      const matchId = asString(slot.matchId);
-      if (matchIds && matchIds.length > 0 && !matchIds.includes(matchId)) continue;
-      if (courtId && slot.courtId !== courtId) continue;
-
-      const result = shiftTime(asString(slot.scheduledTime), slot.scheduledDate as string | undefined, shift);
-      shiftBulk[`schedule/${tid}/${sid}/scheduledTime`] = result.time;
-      if (result.date) shiftBulk[`schedule/${tid}/${sid}/scheduledDate`] = result.date;
-    }
-  }
-  if (Object.keys(shiftBulk).length > 0) await db.ref().update(shiftBulk);
-
-  return JSON.stringify({ success: true, count, message: `${count}경기 ${shift > 0 ? `${shift}분 뒤로` : `${-shift}분 앞으로`} 이동` });
+  return JSON.stringify({
+    success: true, count: p.changes.length,
+    message: `${p.changes.length}경기 ${shift > 0 ? `${shift}분 뒤로` : `${-shift}분 앞으로`} 이동`,
+    ...(p.warnings.length ? { warnings: p.warnings } : {}), ...(p.notes.length ? { notes: p.notes } : {}),
+  });
 }
 
+/**
+ * 자동 일정 배정 (M1e 일정 엔진, shared/rules/scheduleEngine.ts = 관리자 일정 탭과 같은 함수).
+ * 고정(schedulePinned)·시작한 경기는 옮기지 않고, 설정 날짜 밖으로 넘기지 않는다(못 놓은 경기는 이유와 함께 돌려준다).
+ * 부 하나만(divisionId) 또는 단계 하나만(stageFilter) 배정하면 다른 경기의 자리를 고정 점유로 둔다.
+ */
 export async function generateSchedule(input: Record<string, unknown>): Promise<string> {
   const tid = asString(input.tournamentId);
-  const startTime = asString(input.startTime, "09:00");
-  const endTime = asString(input.endTime, "19:00");
-  // 경기 시간(= 같은 코트 다음 경기까지 간격). 선수 휴식은 이 시간이 끝난 뒤부터 잰다.
-  const interval = asNumber(input.intervalMinutes, 30);
-  // 최소 휴식(앞 경기 종료 → 다음 경기 시작). 없으면 경기 스테이지의 대회 규칙(schedule.minRestMinutes, 기본 30분)
-  const minRestOverride = typeof input.minRestMinutes === "number" && Number.isFinite(input.minRestMinutes) && input.minRestMinutes >= 0
-    ? input.minRestMinutes : null;
-  const scheduleDate = asString(input.scheduleDate, new Date().toISOString().split("T")[0]);
-  const inputScheduleDates = (input.scheduleDates as string[]) || [];
-  const nextDayStart = asString(input.nextDayStartTime, startTime);
-
-  const breakStartStr = input.breakStart as string | undefined;
-  const breakEndStr = input.breakEnd as string | undefined;
-  const stageFilter = input.stageFilter as string | undefined;
-  const onlyUnassigned = asBoolean(input.onlyUnassigned);
-
-  const toMin = parseTimeToMinutes;
-
-  const dayStart = toMin(startTime);
-  const dayEnd = toMin(endTime);
-  const nextDayStartMin = toMin(nextDayStart);
-  const breakStart = breakStartStr ? toMin(breakStartStr) : -1;
-  const breakEnd = breakEndStr ? toMin(breakEndStr) : -1;
-  if (breakStart >= 0 && breakEnd >= 0 && breakStart >= breakEnd) {
-    return JSON.stringify({ error: `휴식 시작(${breakStartStr})이 종료(${breakEndStr})보다 같거나 늦습니다.` });
-  }
-  if (dayStart >= dayEnd) {
-    return JSON.stringify({ error: `시작 시간(${startTime})이 종료 시간(${endTime})보다 같거나 늦습니다.` });
-  }
-
-  const schedTourSnap = await db.ref(`tournaments/${tid}`).once("value");
-  const schedTourData = schedTourSnap.exists() ? schedTourSnap.val() as Record<string, unknown> : {};
-  const scheduleDates: string[] = Array.isArray(schedTourData.scheduleDates)
-    ? schedTourData.scheduleDates as string[]
-    : inputScheduleDates;
-
-  let effectiveStartDate = scheduleDate;
-  if (scheduleDates.length > 0) {
-    const validDate = scheduleDates.find(d => d >= scheduleDate);
-    if (validDate) effectiveStartDate = validDate;
-  }
-
-  const matchesSnap = await db.ref(`matches/${tid}`).once("value");
-  if (!matchesSnap.exists()) return JSON.stringify({ error: "경기가 없습니다." });
-  const courtsSnap = await db.ref("courts").once("value");
-  if (!courtsSnap.exists()) return JSON.stringify({ error: "코트가 없습니다." });
-
-  const allMatchList: RawMatch[] = Object.entries(matchesSnap.val())
-    .map(([id, v]) => ({ id, ...(v as Record<string, unknown>) }));
-  let matchList = allMatchList;
-
-  if (onlyUnassigned) {
-    matchList = matchList.filter((m) =>
-      (m.status === "pending" || m.status === "in_progress") && !m.scheduledDate);
-  } else {
-    matchList = matchList.filter((m) => m.status === "pending" || m.status === "in_progress");
-  }
-
-  if (stageFilter) {
-    matchList = matchList.filter((m) => m.stageId === stageFilter);
-  }
-  // 부(M1d): divisionId를 주면 그 부의 경기만 배정한다. 다른 부의 일정은 고정 점유로 보고 코트·선수 겹침을 피한다.
-  const divisionFilter = asString(input.divisionId);
-  if (divisionFilter && hasDivisionNodes(schedTourData)) {
-    matchList = matchList.filter((m) => divisionIdOfMatch(schedTourData, m as { divisionId?: unknown; stageId?: unknown }) === divisionFilter);
-  }
-
-  if (matchList.length === 0) return JSON.stringify({ error: "배정할 경기가 없습니다." });
-
-  const courts: ScheduleCourt[] = Object.entries(courtsSnap.val())
-    .map(([id, v]) => ({ id, name: (v as { name: string }).name }));
-
-  const teamsSnap = await db.ref(`teams/${tid}`).once("value");
-  const members = teamMemberMap(teamsSnap.exists() ? teamsSnap.val() as Record<string, unknown> : {});
-  const { slots, skippedCount } = allocateSchedule(matchList, courts, {
-    dayStart,
-    dayEnd,
-    nextDayStartMin,
-    breakStart,
-    breakEnd,
-    matchDuration: interval,
-    scheduleDates,
-    effectiveStartDate,
-    // 부 하나만 배정하면 다른 부가 이미 쓰는 코트 시간을 피한다
-    respectFixedCourts: !!divisionFilter,
-  }, schedTourData, { minRestOverride, allMatches: allMatchList, members });
-  const restLabel = minRestOverride !== null ? `${minRestOverride}분` : "대회 규칙(단계별)";
-
-  const scheduleBulk: Record<string, unknown> = {};
-  for (const slot of slots) {
-    const mid = asString(slot.matchId);
-    scheduleBulk[`matches/${tid}/${mid}/scheduledTime`] = slot.scheduledTime;
-    scheduleBulk[`matches/${tid}/${mid}/scheduledDate`] = slot.scheduledDate;
-    scheduleBulk[`matches/${tid}/${mid}/courtId`] = slot.courtId;
-    scheduleBulk[`matches/${tid}/${mid}/courtName`] = slot.courtName;
-  }
-
-  // 부만 배정할 때는 다른 부의 일정 슬롯을 남긴다 (이번에 다시 배정한 경기의 옛 슬롯만 지운다)
-  const keepOthers = onlyUnassigned || !!divisionFilter;
-  if (!keepOthers) {
-    scheduleBulk[`schedule/${tid}`] = null;
-  }
-  await db.ref().update(scheduleBulk);
-
-  const slotBulk: Record<string, unknown> = {};
-  if (keepOthers) {
-    const reassigned = new Set(slots.map(s => asString(s.matchId)));
-    const existingSnap = await db.ref(`schedule/${tid}`).once("value");
-    if (existingSnap.exists()) {
-      existingSnap.forEach((child) => {
-        const v = child.val() as Record<string, unknown>;
-        slotBulk[`schedule/${tid}/${child.key}`] = reassigned.has(asString(v?.matchId)) ? null : v;
-      });
-    }
-  }
-  for (const slot of slots) {
-    const key = db.ref(`schedule/${tid}`).push().key!;
-    slotBulk[`schedule/${tid}/${key}`] = slot;
-  }
-  await db.ref().update(slotBulk);
-
-  const dates = [...new Set(slots.map((s) => asString(s.scheduledDate)))].sort();
-  const summary = dates.map((d) => {
-    const daySlots = slots.filter((s) => s.scheduledDate === d);
-    const times = daySlots.map((s) => asString(s.scheduledTime)).sort();
-    return `${d}: ${daySlots.length}경기 (${times[0]}~${times[times.length - 1]})`;
-  }).join(", ");
-
-  const scheduleDetail = slots.map(s => `${s.scheduledDate} ${s.scheduledTime} [${s.courtName}] ${s.label}`).join("\n");
-
+  const d = await loadScheduleData(tid, readPath);
+  if (Object.keys(d.matches).length === 0) return JSON.stringify({ error: "경기가 없습니다." });
+  if (Object.keys(d.courts).length === 0) return JSON.stringify({ error: "코트가 없습니다." });
+  const g = planGenerate(d, input, todayLocal());
+  if ("error" in g) return JSON.stringify({ error: g.error });
+  const updates = writeFor(d, g.cfg, g.ms, g.changes);
+  if (Object.keys(updates).length > 0) await db.ref().update(updates);
+  const summary = planSummary(g);
+  const restLabel = g.cfg.restOverride !== null ? `${g.cfg.restOverride}분` : "대회 규칙(부·단계별)";
   return JSON.stringify({
     success: true,
-    count: slots.length,
-    skipped: skippedCount,
-    dates: dates.length,
-    summary,
-    scheduleDetail,
-    settings: { interval, minRest: restLabel, restMeasuredFrom: "앞 경기 종료", breakTime: breakStartStr ? `${breakStartStr}-${breakEndStr}` : "없음", endTime },
-    message: `${slots.length}경기 스케줄 생성 완료 (${dates.length}일, 최소 휴식 ${restLabel}(앞 경기 종료→다음 경기 시작), 경기 시간 ${interval}분${breakStartStr ? `, 점심 ${breakStartStr}-${breakEndStr}` : ""})`,
+    ...summary,
+    dates: g.plan.metrics.daysUsed,
+    settings: { days: g.cfg.days.map(x => x.date), defaultMinutes: g.cfg.defaultMinutes, minRest: restLabel, restMeasuredFrom: "앞 경기 종료", bufferMinutes: g.cfg.bufferMinutes },
+    message: `${g.plan.assignments.length}경기 일정 배정 (${g.plan.metrics.daysUsed}일, ${g.plan.metrics.firstStart}~${g.plan.metrics.lastEnd}, 최소 휴식 ${restLabel}(앞 경기 종료→다음 경기 시작))${g.plan.unscheduled.length ? `, 배정 못 한 경기 ${g.plan.unscheduled.length}개(이유는 unscheduled)` : ""}`,
   });
 }
 
@@ -325,13 +181,21 @@ export async function moveMatchesToCourt(input: Record<string, unknown>): Promis
   const matchesSnap = await db.ref(`matches/${tid}`).once("value");
   if (!matchesSnap.exists()) return JSON.stringify({ error: "경기가 없습니다." });
 
-  let count = 0;
+  // 경기와 일정표를 한 번의 다중 경로 쓰기로 (중간에 실패해 반만 옮겨지지 않게, docs/05 §3.5). 시작한 경기도 옮긴다(테이블 이름 바꾸기와 같다).
+  const bulk: Record<string, unknown> = {};
+  const moved = new Set<string>();
   for (const [mid, match] of Object.entries(matchesSnap.val() as Record<string, Record<string, unknown>>)) {
     if (match.courtId === fromCourtId) {
-      await db.ref(`matches/${tid}/${mid}`).update({ courtId: toCourtId, courtName: toCourtName });
-      count++;
+      bulk[`matches/${tid}/${mid}/courtId`] = toCourtId;
+      bulk[`matches/${tid}/${mid}/courtName`] = toCourtName;
+      moved.add(mid);
     }
   }
+  const sched = (await db.ref(`schedule/${tid}`).once("value")).val() as Record<string, Record<string, unknown>> | null;
+  for (const [k, slot] of Object.entries(sched ?? {})) {
+    if (moved.has(asString(slot?.matchId))) { bulk[`schedule/${tid}/${k}/courtId`] = toCourtId; bulk[`schedule/${tid}/${k}/courtName`] = toCourtName; }
+  }
+  if (Object.keys(bulk).length > 0) await db.ref().update(bulk);
 
-  return JSON.stringify({ success: true, count, message: `${count}경기 코트 이동 완료` });
+  return JSON.stringify({ success: true, count: moved.size, message: `${moved.size}경기 코트 이동 완료` });
 }

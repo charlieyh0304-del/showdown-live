@@ -1,14 +1,25 @@
-import { useState, useMemo, useCallback } from 'react';
+import { useState, useMemo, useCallback, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import { calculateMatchCount, countPlayableMatches } from '@shared/utils/tournament';
 import { showWarning } from '@shared/utils/toast';
 import { showConfirm } from '@shared/utils/confirm';
-import { CLEARED_SCHEDULE_FIELDS, buildManualScheduleUpdate, combineWriteResults, notifyWriteOutcome, scheduleKeepMatchIds, type WriteResult } from '@shared/utils/dataWrites';
+import { CLEARED_SCHEDULE_FIELDS, buildManualScheduleUpdate, combineWriteResults, monotonicUpdatedAt, notifyWriteOutcome, scheduleSlotKey, type WriteResult } from '@shared/utils/dataWrites';
 import type { Match, MatchStatus, MatchUpdate, ScheduleSlot, Team, Tournament } from '@shared/types';
 import { resolveCompetitionRules, type TournamentLike } from '@shared/rules/competitionRules';
-import { allocateMatches, teamMemberMap, toAllocMatch, toFixedMatches } from '@shared/rules/scheduling';
+import { teamMemberMap } from '@shared/rules/scheduling';
+import {
+  checkChanges, generateNotBefore, localAbs, localDateTime, movedExisting, placedScheduleDays, planBulkShift, planChanges, planSchedule, validateSchedule,
+  type ScheduleChange, type ScheduleReason, type StoredScheduleConfig,
+} from '@shared/rules/scheduleEngine';
 import { findDivision, hasDivisionNodes, matchDivisionName, matchesOfDivision } from '@shared/rules/divisions';
 import { firstSameTimeConflict, manualScheduleIssues } from '@shared/rules/adminOps';
+import { flowGroupLabel } from '@shared/utils/flowText';
+import ScheduleSettingsPanel from './schedule/ScheduleSettingsPanel';
+import ScheduleGridEditor from './schedule/ScheduleGridEditor';
+import {
+  changesToPaths, draftFromConfig, draftIssues, engineView, issueI18n, prevPinnedOf, pushUndo, reasonI18n, storedFromDraft, undoChanges,
+  withPlacedDates, type ConfigDraft, type UndoEntry,
+} from './schedule/scheduleEditorModel';
 
 // Firebase can return arrays as objects with numeric keys; ensure we always get an array
 function toArray<T>(val: T[] | Record<string, T> | undefined | null): T[] {
@@ -25,9 +36,9 @@ const STATUS_LABEL_KEYS: Record<MatchStatus, string> = {
 };
 
 const STATUS_ICONS: Record<MatchStatus, string> = {
-  pending: '\u23F3',
-  in_progress: '\u25B6',
-  completed: '\u2713',
+  pending: '⏳',
+  in_progress: '▶',
+  completed: '✓',
 };
 
 const STATUS_COLORS: Record<MatchStatus, string> = {
@@ -36,9 +47,11 @@ const STATUS_COLORS: Record<MatchStatus, string> = {
   completed: 'bg-green-600 text-white',
 };
 
+const KE = 'admin.scheduleEngine';
+
 export interface ScheduleTabProps {
-  /** 대회 규칙(단계별 최소 휴식)과 예상 경기 수 계산에 쓴다 */
-  tournament: Pick<Tournament, 'stages' | 'qualifyingConfig' | 'finalsConfig' | 'rankingMatchConfig'> & TournamentLike;
+  /** 대회 규칙(단계별 최소 휴식·칸 길이)과 예상 경기 수 계산, 저장된 일정 설정(scheduleConfig)에 쓴다 */
+  tournament: Pick<Tournament, 'stages' | 'qualifyingConfig' | 'finalsConfig' | 'rankingMatchConfig'> & TournamentLike & { id?: string; scheduleConfig?: StoredScheduleConfig; date?: string };
   matches: Match[];
   courts: { id: string; name: string }[];
   referees: { id: string; name: string }[];
@@ -53,9 +66,15 @@ export interface ScheduleTabProps {
   teams?: ReadonlyArray<Pick<Team, 'id' | 'memberIds' | 'roster'>>;
   /** 부가 있는 대회에서 고른 부 (배정·보기 범위를 '이 부만'으로 좁힐 수 있다) */
   divisionId?: string | null;
+  /** 대회 ID (일정 쓰기 경로) */
+  tournamentId: string;
+  /** 루트 다중 경로 쓰기 (경기 필드 + 일정표를 한 번에, M1e). 성공하면 true */
+  writePaths: (updates: Record<string, unknown>) => Promise<boolean>;
+  /** 일정 설정 저장 (tournaments/{tid}/scheduleConfig) */
+  saveScheduleConfig?: (cfg: StoredScheduleConfig) => Promise<unknown>;
 }
 
-export default function ScheduleTab({ tournament, matches: allMatches, courts: allCourts, referees, schedule: allSchedule, setScheduleBulk, updateMatch, updateMatchesBulk, updateScheduleSlot, participantCount, teams = [], divisionId = null }: ScheduleTabProps) {
+export default function ScheduleTab({ tournament, matches: allMatches, courts: allCourts, referees, schedule: allSchedule, setScheduleBulk, updateMatch, participantCount, teams = [], divisionId = null, tournamentId, writePaths, saveScheduleConfig }: ScheduleTabProps) {
   const { t } = useTranslation();
   // 부(M1d): 코트·일정은 모든 부가 함께 쓴다. 범위 '이 부만'이면 그 부의 경기만 보고 배정하며, 다른 부의 일정은 고정 점유(코트·선수)로 남긴다.
   const multi = !!divisionId && hasDivisionNodes(tournament);
@@ -64,34 +83,90 @@ export default function ScheduleTab({ tournament, matches: allMatches, courts: a
   const divisionOnly = multi && range === 'division' && !!division;
   const matches = useMemo(() => (divisionOnly ? matchesOfDivision(tournament, allMatches, divisionId!) : allMatches), [divisionOnly, tournament, allMatches, divisionId]);
   const scopeIds = useMemo(() => new Set(matches.map(m => m.id)), [matches]);
-  const schedule = useMemo(() => (divisionOnly ? allSchedule.filter(s => scopeIds.has(s.matchId)) : allSchedule), [divisionOnly, allSchedule, scopeIds]);
   const otherMatchIds = useMemo(() => allMatches.filter(m => !scopeIds.has(m.id)).map(m => m.id), [allMatches, scopeIds]);
   const members = useMemo(() => teamMemberMap(teams as Array<{ id: string; memberIds?: unknown; roster?: unknown }>), [teams]);
-  // 대회에 배정된 경기장만 필터 (경기 또는 스케줄에서 사용된 courtId)
+  // 일괄 이동·코트 이동 고르기: 경기·일정에서 쓰는 테이블 (아직 배정 전이면 전체)
   const courts = useMemo(() => {
     const usedCourtIds = new Set<string>();
     for (const m of allMatches) { if (m.courtId) usedCourtIds.add(m.courtId); }
     for (const s of allSchedule) { if (s.courtId) usedCourtIds.add(s.courtId); }
-    if (usedCourtIds.size === 0) return allCourts; // 아직 배정 전이면 전체 표시
+    if (usedCourtIds.size === 0) return allCourts;
     return allCourts.filter(c => usedCourtIds.has(c.id));
   }, [allCourts, allMatches, allSchedule]);
-  const [startTime, setStartTime] = useState('09:00');
-  const [interval, setInterval_] = useState(30);
-  const [endTime, setEndTime] = useState('19:00');
+
+  // ===== 일정 설정 (M1e): 날짜·시작·마감·휴식·테이블·기본 칸 길이 =====
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const id = setInterval(() => setNowMs(Date.now()), 60_000);
+    return () => clearInterval(id);
+  }, []);
+  const todayLocal = localDateTime(nowMs).date;
+  const savedConfig = tournament.scheduleConfig ?? null;
+  const initialDraft = useMemo(
+    () => {
+      if (savedConfig?.days?.length) return draftFromConfig(engineView(tournament, [], allCourts, [], savedConfig, null, todayLocal).cfg);
+      // 저장된 날짜가 없으면: 대회 날짜(없으면, 배정된 경기도 없을 때만 오늘) + 배정된 경기의 날짜 (서버 configFromInput과 같은 규칙)
+      const anyPlaced = placedScheduleDays(allMatches, new Set()).length > 0;
+      return withPlacedDates(draftFromConfig(engineView(tournament, [], allCourts, [], savedConfig, null, anyPlaced ? '' : todayLocal).cfg), allMatches);
+    },
+    // 저장된 설정이 바뀌면(다른 관리자·챗봇) 초안을 다시 만든다
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [JSON.stringify(savedConfig), allCourts.length, savedConfig?.days?.length ? 0 : allMatches.length],
+  );
+  const [draftState, setDraft] = useState<{ base: ConfigDraft; draft: ConfigDraft }>({ base: initialDraft, draft: initialDraft });
+  const draft = draftState.base === initialDraft ? draftState.draft : initialDraft;
+  const updateDraft = (next: ConfigDraft) => setDraft({ base: initialDraft, draft: next });
+  const [savingConfig, setSavingConfig] = useState(false);
+  const interval = draft.individualMinutes;
   /** 이번 배정에만 쓰는 최소 휴식(분). '' = 대회 규칙(단계별 schedule.minRestMinutes) */
   const [restOverride, setRestOverride] = useState<string>('');
   const rulesRest = resolveCompetitionRules(tournament).schedule.minRestMinutes;
-  const [nextDayStartTime, setNextDayStartTime] = useState('09:00');
+  const stored = useMemo(() => storedFromDraft(draft, savedConfig), [draft, savedConfig]);
+  // 엔진 보기: 모든 부의 경기(같은 사람·같은 테이블은 부를 넘어 하나), 모든 테이블
+  const view = useMemo(() => engineView(tournament, allMatches, allCourts, teams, stored, restOverride === '' ? null : Number(restOverride), todayLocal), [tournament, allMatches, allCourts, teams, stored, restOverride, todayLocal]);
+  const issues = useMemo(() => validateSchedule(view.ms, view.cfg), [view]);
+  const nowAbs = localAbs(nowMs, view.cfg.timeZone);
   const [generating, setGenerating] = useState(false);
-  const [scheduleDate, setScheduleDate] = useState(new Date().toISOString().split('T')[0]);
   const [onlyUnassigned, setOnlyUnassigned] = useState(false);
-  const [breakStart, setBreakStart] = useState('');
-  const [breakEnd, setBreakEnd] = useState('');
+  const [lastPlan, setLastPlan] = useState<{ explanations: Record<string, ScheduleReason[]>; unscheduled: Array<{ matchId: string; label: string; reason: ScheduleReason }>; count: number } | null>(null);
+  const [undoStack, setUndoStack] = useState<UndoEntry[]>([]);
   const [shiftMinutes, setShiftMinutes] = useState(30);
   const [shiftCourtId, setShiftCourtId] = useState('');
+  const [shiftDate, setShiftDate] = useState('');
+  const [shiftAfter, setShiftAfter] = useState('');
   const [moveFromCourt, setMoveFromCourt] = useState('');
   const [moveToCourt, setMoveToCourt] = useState('');
 
+  const groupName = useCallback((m: { groupId: string }) => (m.groupId ? flowGroupLabel(tournament, m.groupId, t) ?? t(`${KE}.groupName`, { group: m.groupId }) : ''), [tournament, t]);
+  const roundLabels = useMemo(() => new Map(allMatches.map(m => [m.id, m.roundLabel ?? ''])), [allMatches]);
+  const roundText = useCallback((m: { id: string; round: number; groupId: string }) => roundLabels.get(m.id) || (m.groupId && m.round ? t(`${KE}.roundName`, { round: m.round }) : ''), [roundLabels, t]);
+
+  /** 바뀐 자리 쓰기 (경기 필드 + 일정표 한 번에) + 되돌리기 기록 */
+  const applyChanges = useCallback(async (changes: ScheduleChange[], label: string, extra: Record<string, unknown> = {}): Promise<boolean> => {
+    if (changes.length === 0 && Object.keys(extra).length === 0) return true;
+    const paths = { ...changesToPaths(tournamentId, changes, allMatches, allCourts, allSchedule, view.ms, Date.now()), ...extra };
+    const ok = await writePaths(paths);
+    if (ok && changes.length > 0) setUndoStack(s => pushUndo(s, { label, changes, prevPinned: prevPinnedOf(view.ms, changes) }));
+    return ok;
+  }, [tournamentId, allMatches, allCourts, allSchedule, view.ms, writePaths]);
+
+  const handleUndo = useCallback(async () => {
+    const last = undoStack[undoStack.length - 1];
+    if (!last) return;
+    const ok = await writePaths(changesToPaths(tournamentId, undoChanges(last), allMatches, allCourts, allSchedule, view.ms, Date.now()));
+    if (ok) setUndoStack(s => s.slice(0, -1));
+    else showWarning(t(`${KE}.grid.saveFailed`));
+  }, [undoStack, writePaths, tournamentId, allMatches, allCourts, allSchedule, view.ms, t]);
+
+  const handleSaveConfig = useCallback(async () => {
+    if (!saveScheduleConfig || draftIssues(draft).length > 0) return;
+    setSavingConfig(true);
+    try {
+      await saveScheduleConfig(stored);
+    } finally {
+      setSavingConfig(false);
+    }
+  }, [saveScheduleConfig, draft, stored]);
 
   // Manual schedule editing state
   const [manualEdits, setManualEdits] = useState<Record<string, { scheduledDate: string; scheduledTime: string; courtId: string; courtName: string }>>({});
@@ -135,7 +210,7 @@ export default function ScheduleTab({ tournament, matches: allMatches, courts: a
         courtName: matches.find(m => m.id === matchId)?.courtName || '',
       };
       if (field === 'courtId') {
-        const court = courts.find(c => c.id === value);
+        const court = allCourts.find(c => c.id === value);
         return { ...prev, [matchId]: { ...current, courtId: value, courtName: court?.name || '' } };
       }
       return { ...prev, [matchId]: { ...current, [field]: value } };
@@ -163,34 +238,40 @@ export default function ScheduleTab({ tournament, matches: allMatches, courts: a
     setScheduleConflict('');
     setSavingMatchId(matchId);
     try {
-      // 비운 필드는 null로 보내 Firebase에서 삭제한다
-      const matchData = buildManualScheduleUpdate(edit);
-      // 매치 + 스케줄 슬롯을 동시에 업데이트
-      const match = matches.find(m => m.id === matchId);
-      const existingSlot = schedule.find(s => s.matchId === matchId);
-      const label = match?.type === 'individual'
-        ? `${match.player1Name ?? ''} vs ${match.player2Name ?? ''}`
-        : `${match?.team1Name ?? ''} vs ${match?.team2Name ?? ''}`;
-      const [matchResult] = await Promise.all([
-        updateMatch(matchId, matchData),
-        updateScheduleSlot({
+      // 경기 필드 + 일정표를 한 번에 (비운 필드는 null로 지운다)
+      const data = buildManualScheduleUpdate(edit);
+      const m = view.ms.find(x => x.id === matchId);
+      let ok: boolean;
+      if (data.scheduledDate && data.scheduledTime) {
+        // 날짜 + 시각이 모두 있으면 일정 엔진 쓰기 (되돌리기 기록 포함)
+        const to = { date: data.scheduledDate, start: Number(data.scheduledTime.split(':')[0]) * 60 + Number(data.scheduledTime.split(':')[1]), courtId: data.courtId || '' };
+        ok = await applyChanges([{ matchId, from: m?.placed ?? null, to }], t(`${KE}.grid.moveLabel`, { match: m?.label ?? matchId, date: data.scheduledDate, time: data.scheduledTime, court: data.courtName ?? '' }));
+      } else {
+        // 일부만(날짜만·테이블만·시각만): 필드마다 따로 쓴다 (비운 필드만 지우고 나머지는 둔다, 일정표 슬롯은 합친 값으로)
+        const base = `matches/${tournamentId}/${matchId}`;
+        const match = allMatches.find(x => x.id === matchId);
+        const slot = allSchedule.find(s => s.matchId === matchId);
+        const paths: Record<string, unknown> = { [`${base}/updatedAt`]: monotonicUpdatedAt(Date.now(), match?.updatedAt) };
+        for (const [k, v] of Object.entries(data)) paths[`${base}/${k}`] = v ?? null;
+        paths[`schedule/${tournamentId}/${slot?.id ?? scheduleSlotKey(matchId)}`] = {
           matchId,
-          courtId: edit.courtId || existingSlot?.courtId || '',
-          courtName: edit.courtName || existingSlot?.courtName || '',
-          scheduledTime: edit.scheduledTime || existingSlot?.scheduledTime || '',
-          scheduledDate: edit.scheduledDate || existingSlot?.scheduledDate || '',
-          label: existingSlot?.label || label,
-          status: existingSlot?.status || match?.status || 'pending',
-        }),
-      ]);
+          courtId: edit.courtId || slot?.courtId || '',
+          courtName: edit.courtName || slot?.courtName || '',
+          scheduledTime: edit.scheduledTime || slot?.scheduledTime || '',
+          scheduledDate: edit.scheduledDate || slot?.scheduledDate || '',
+          label: slot?.label || m?.label || '',
+          status: slot?.status || match?.status || 'pending',
+        };
+        ok = await writePaths(paths);
+      }
       // 실패 시 편집 내용을 유지해 다시 저장할 수 있게 한다
-      if (notifyWriteOutcome(combineWriteResults([matchResult]), t) !== 'failed') {
+      if (notifyWriteOutcome(ok ? 'written' : 'failed', t) !== 'failed') {
         setManualEdits(prev => { const next = { ...prev }; delete next[matchId]; return next; });
       }
     } finally {
       setSavingMatchId(null);
     }
-  }, [manualEdits, matches, schedule, updateMatch, updateScheduleSlot, checkPlayerTimeConflict, scheduleIssuesFor, t]);
+  }, [manualEdits, checkPlayerTimeConflict, scheduleIssuesFor, t, view.ms, applyChanges, tournamentId, allMatches, allSchedule, writePaths]);
 
   const handleResetSchedule = useCallback(async () => {
     if (!await showConfirm({ message: t('admin.tournamentDetail.scheduleTab.resetConfirm'), destructive: true })) return;
@@ -206,6 +287,7 @@ export default function ScheduleTab({ tournament, matches: allMatches, courts: a
       // 범위가 '이 부만'이면 다른 부의 일정 슬롯은 남긴다
       await setScheduleBulk([], divisionOnly ? otherMatchIds : undefined);
       setManualEdits({});
+      setUndoStack([]);
       notifyWriteOutcome(combineWriteResults(results), t);
     } finally {
       setResettingSchedule(false);
@@ -239,8 +321,18 @@ export default function ScheduleTab({ tournament, matches: allMatches, courts: a
     return calculateMatchCount(participantCount, hasGroupStage, groupCount, hasFinalsStage, advanceCount, rankingMatch, finalsStartRound);
   }, [tournament.stages, tournament.qualifyingConfig, tournament.finalsConfig, tournament.rankingMatchConfig, participantCount]);
 
+  const labelOf = useCallback((id: string) => view.ms.find(m => m.id === id)?.label ?? id, [view.ms]);
+  const courtNameOf = useCallback((id: string) => allCourts.find(c => c.id === id)?.name ?? id, [allCourts]);
+
+  /**
+   * 자동 배정 (일정 엔진 = 서버 generate_schedule·챗봇과 같은 shared/rules/scheduleEngine.ts):
+   * 고정·시작한 경기는 그대로, 범위('이 부만')·미배정만으로 대상을 좁히고, 다른 경기의 자리는 고정 점유로 본다.
+   * 지킬 조건(같은 테이블 한 경기, 같은 사람 겹침 금지, 종료→시작 휴식, 선행 경기·원천 단계, 휴식 시간·테이블 시간)은 어기지 않고,
+   * 설정 날짜 안에 못 놓은 경기는 이유와 함께 알린다. 기존 자리를 옮기면 확인을 받는다.
+   */
   const generateSchedule = useCallback(async () => {
-    if (courts.length === 0 || matches.length === 0) return;
+    if (allCourts.length === 0 || matches.length === 0) return;
+    if (draftIssues(draft).length > 0) { showWarning(t(`${KE}.settings.fixFirst`)); return; }
 
     // 경기 수 초과 검증
     // BYE(부전승) 경기는 치르지 않으므로 세지 않는다
@@ -254,113 +346,87 @@ export default function ScheduleTab({ tournament, matches: allMatches, courts: a
       return;
     }
 
-    // 스케줄 중복 검증 (이미 스케줄이 배정된 경기 존재 여부)
-    if (!onlyUnassigned) {
-      const alreadyScheduled = matches.filter(m => m.scheduledDate && (m.status === 'pending' || m.status === 'in_progress'));
-      if (alreadyScheduled.length > 0) {
-        const confirmed = await showConfirm({ message: t('admin.tournamentDetail.scheduleTab.overwriteConfirm', {
-          count: alreadyScheduled.length,
-          defaultValue: `이미 스케줄이 배정된 경기가 ${alreadyScheduled.length}건 있습니다.\n기존 스케줄을 덮어쓰시겠습니까?`,
-        }) });
-        if (!confirmed) return;
-      }
+    const targetIds = new Set(view.ms.filter(m => scopeIds.has(m.id) && !m.started && !m.pinned && (!onlyUnassigned || !m.placed)).map(m => m.id));
+    if (targetIds.size === 0) { showWarning(t(`${KE}.nothingToPlace`)); return; }
+    // 대회 진행 중이면 지난 시각에 놓지 않는다 (서버 generate_schedule과 같은 generateNotBefore)
+    const notBefore = generateNotBefore(view.cfg, localAbs(Date.now(), view.cfg.timeZone));
+    const plan = planSchedule(view.ms, view.cfg, { targetIds, ...(notBefore !== undefined ? { notBefore } : {}) });
+    const changes = planChanges(view.ms, plan);
+    // 스케줄 덮어쓰기 확인 (이미 자리가 있는 경기를 옮길 때)
+    const moved = movedExisting(changes);
+    if (moved.length > 0) {
+      const confirmed = await showConfirm({ message: t('admin.tournamentDetail.scheduleTab.overwriteConfirm', {
+        count: moved.length,
+        defaultValue: `이미 스케줄이 배정된 경기가 ${moved.length}건 있습니다.\n기존 스케줄을 덮어쓰시겠습니까?`,
+      }) });
+      if (!confirmed) return;
     }
 
     setGenerating(true);
     try {
-      const targetMatches = onlyUnassigned
-        ? matches.filter(m => (m.status === 'pending' || m.status === 'in_progress') && !m.scheduledDate)
-        : matches.filter(m => m.status === 'pending' || m.status === 'in_progress');
-      const newSlots: Omit<ScheduleSlot, 'id'>[] = [];
-
-      // 배정은 서버 generate_schedule과 같은 shared/rules/scheduling.ts를 쓴다:
-      // 휴식 = 앞 경기 종료(시작 + 경기 시간) → 다음 경기 시작, 최소값 = 경기 스테이지의 대회 규칙(schedule.minRestMinutes) 또는 이번 지정값.
-      // 단체전은 팀원 전원, 대진 경기는 원천 경기(sourceMatch1/2) 종료 + 휴식 이후.
-      const toMin = (hhmm: string) => { const [h, m] = hhmm.split(':').map(Number); return h * 60 + m; };
-      const asRaw = (m: Match) => m as unknown as Record<string, unknown> & { id: string };
-      const targetIds = new Set(targetMatches.map(m => m.id));
-      const allocation = allocateMatches(
-        targetMatches.map(m => toAllocMatch(asRaw(m), tournament, restOverride === '' ? null : Number(restOverride), members)),
-        courts.map(c => ({ id: c.id, name: c.name })),
-        {
-          dayStart: toMin(startTime),
-          dayEnd: toMin(endTime),
-          nextDayStartMin: toMin(nextDayStartTime),
-          breakStart: breakStart ? toMin(breakStart) : -1,
-          breakEnd: breakEnd ? toMin(breakEnd) : -1,
-          matchDuration: interval,
-          scheduleDates: [],
-          effectiveStartDate: scheduleDate,
-          // 한 부만 배정하면 다른 부가 이미 쓰는 코트 시간을 피한다
-          respectFixedCourts: divisionOnly,
-        },
-        toFixedMatches(allMatches.map(asRaw), targetIds, members),
-      );
-      const byId = new Map(matches.map(m => [m.id, m]));
-
+      // 심판이 없는 경기에 차례로 심판 배정 (기존 동작)
+      const extra: Record<string, unknown> = {};
       let refereeIndex = 0;
-      const batchUpdates: Array<{ matchId: string; data: Partial<Match> }> = [];
-      for (const slot of allocation.slots) {
-        const match = byId.get(slot.matchId);
-        if (!match) continue;
-        const label = match.type === 'individual'
-          ? `${match.player1Name ?? ''} vs ${match.player2Name ?? ''}`
-          : `${match.team1Name ?? ''} vs ${match.team2Name ?? ''}`;
-        newSlots.push({
-          matchId: match.id,
-          courtId: slot.courtId,
-          courtName: slot.courtName,
-          scheduledTime: slot.scheduledTime,
-          scheduledDate: slot.scheduledDate,
-          label,
-          status: match.status,
-        });
-        const matchUpdate: Partial<Match> = {
-          scheduledTime: slot.scheduledTime,
-          scheduledDate: slot.scheduledDate,
-          courtId: slot.courtId,
-          courtName: slot.courtName,
-        };
-        if (!match.refereeId && referees.length > 0) {
-          const ref = referees[refereeIndex % referees.length];
-          matchUpdate.refereeId = ref.id;
-          matchUpdate.refereeName = ref.name;
-          refereeIndex++;
+      for (const a of plan.assignments) {
+        const match = allMatches.find(m => m.id === a.matchId);
+        if (match && !match.refereeId && referees.length > 0) {
+          const ref = referees[refereeIndex++ % referees.length];
+          extra[`matches/${tournamentId}/${match.id}/refereeId`] = ref.id;
+          extra[`matches/${tournamentId}/${match.id}/refereeName`] = ref.name;
         }
-        batchUpdates.push({ matchId: match.id, data: matchUpdate });
       }
-
-      // 배치 업데이트: 모든 매치를 한번에 저장
-      await updateMatchesBulk(batchUpdates);
-
-      // 슬롯은 matchId 기준으로 저장되므로 재생성해도 누적되지 않는다.
-      // - 미배정만 배정: 기존 경기의 기존 슬롯은 모두 유지
-      // - 전체 재배정: 이번에 다시 배정하지 않은 완료 경기의 슬롯만 유지
-      await setScheduleBulk(newSlots, [...scheduleKeepMatchIds(matches, onlyUnassigned), ...(divisionOnly ? otherMatchIds : [])]);
+      const ok = await applyChanges(changes, t(`${KE}.generateLabel`, { count: plan.assignments.length }), extra);
+      notifyWriteOutcome(ok ? 'written' : 'failed', t);
+      if (ok) setLastPlan({ explanations: plan.explanations, unscheduled: plan.unscheduled, count: plan.assignments.length });
     } finally {
       setGenerating(false);
     }
-  }, [matches, courts, referees, tournament, startTime, interval, endTime, restOverride, nextDayStartTime, scheduleDate, onlyUnassigned, setScheduleBulk, updateMatchesBulk, expectedMatchCount.total, t, breakStart, breakEnd, allMatches, members, divisionOnly, otherMatchIds]);
+  }, [allCourts.length, matches, draft, tournament, expectedMatchCount.total, view, scopeIds, onlyUnassigned, t, allMatches, referees, tournamentId, applyChanges]);
 
-  // Group schedule by date, then by time
-  const dates = useMemo(() => {
-    const dateSet = [...new Set(schedule.map(s => s.scheduledDate || ''))].sort();
-    return dateSet;
-  }, [schedule]);
+  /** 일괄 이동: 날짜·테이블·시각 이후로 좁히고, 시작한 경기는 옮기지 않는다 (챗봇 shift_schedule과 같은 planBulkShift) */
+  const handleBulkShift = useCallback(async () => {
+    const after = /^\d{1,2}:\d{2}$/.test(shiftAfter) ? Number(shiftAfter.split(':')[0]) * 60 + Number(shiftAfter.split(':')[1]) : undefined;
+    const r = planBulkShift(view.ms.filter(m => scopeIds.has(m.id)), { minutes: shiftMinutes, ...(shiftDate ? { date: shiftDate } : {}), ...(shiftCourtId ? { courtId: shiftCourtId } : {}), ...(after !== undefined ? { fromTime: after } : {}) });
+    if (r.changes.length === 0) { showWarning(t('admin.tournamentDetail.scheduleTab.noMatchesToMove')); return; }
+    const c = checkChanges(view.ms, view.cfg, r.changes);
+    const issueLine = (i: Parameters<typeof issueI18n>[0]) => { const x = issueI18n(i, labelOf, courtNameOf); return t(x.key, x.params); };
+    if (c.errors.length > 0) { showWarning([t(`${KE}.grid.blocked`), ...c.errors.slice(0, 5).map(issueLine)].join('\n')); return; }
+    const lines = [
+      t('admin.tournamentDetail.scheduleTab.shiftConfirm', { count: r.changes.length, minutes: shiftMinutes }),
+      ...(r.skippedStarted ? [t(`${KE}.shiftSkippedStarted`, { count: r.skippedStarted })] : []),
+      ...c.warnings.slice(0, 8).map(issueLine),
+    ];
+    if (!await showConfirm({ message: lines.join('\n') })) return;
+    const ok = await applyChanges(r.changes, t(`${KE}.shiftLabel`, { count: r.changes.length, minutes: shiftMinutes }));
+    notifyWriteOutcome(ok ? 'written' : 'failed', t, shiftMinutes > 0
+      ? t('admin.tournamentDetail.scheduleTab.shiftCompleteForward', { count: r.changes.length, minutes: shiftMinutes })
+      : t('admin.tournamentDetail.scheduleTab.shiftCompleteBackward', { count: r.changes.length, minutes: -shiftMinutes }));
+  }, [view, scopeIds, shiftMinutes, shiftDate, shiftCourtId, shiftAfter, t, applyChanges, labelOf, courtNameOf]);
 
-  const hasMultipleDates = dates.length > 1 || (dates.length === 1 && dates[0] !== '');
+  const handleCourtMove = useCallback(async () => {
+    const target = matches.filter(m => m.courtId === moveFromCourt);
+    if (target.length === 0) { showWarning(t('admin.tournamentDetail.scheduleTab.noMatchesToMove')); return; }
+    const toName = allCourts.find(c => c.id === moveToCourt)?.name || '';
+    if (!await showConfirm({ message: t('admin.tournamentDetail.scheduleTab.courtMoveConfirm', { count: target.length, court: toName }) })) return;
+    // 날짜 + 시각이 있는 경기는 일정 엔진 쓰기(되돌리기 포함), 나머지(테이블만 있는 경기·BYE·무효 경기·날짜 없는 옛 경기)는
+    // 테이블 필드만 바꾼다 (챗봇 move_matches_to_court처럼 그 테이블의 모든 경기를 옮긴다)
+    const placedById = new Map(view.ms.filter(m => m.placed).map(m => [m.id, m.placed!]));
+    const changes: ScheduleChange[] = target.filter(m => placedById.has(m.id)).map(m => ({ matchId: m.id, from: placedById.get(m.id)!, to: { ...placedById.get(m.id)!, courtId: moveToCourt } }));
+    const extra: Record<string, unknown> = {};
+    const now = Date.now();
+    for (const m of target) {
+      if (placedById.has(m.id)) continue;
+      extra[`matches/${tournamentId}/${m.id}/courtId`] = moveToCourt;
+      extra[`matches/${tournamentId}/${m.id}/courtName`] = toName || null;
+      extra[`matches/${tournamentId}/${m.id}/updatedAt`] = monotonicUpdatedAt(now, m.updatedAt);
+      for (const s of allSchedule) if (s.matchId === m.id) { extra[`schedule/${tournamentId}/${s.id}/courtId`] = moveToCourt; extra[`schedule/${tournamentId}/${s.id}/courtName`] = toName; }
+    }
+    const ok = await applyChanges(changes, t('admin.tournamentDetail.scheduleTab.courtMoveComplete', { count: target.length }), extra);
+    notifyWriteOutcome(ok ? 'written' : 'failed', t, t('admin.tournamentDetail.scheduleTab.courtMoveComplete', { count: target.length }));
+    setMoveFromCourt(''); setMoveToCourt('');
+  }, [matches, moveFromCourt, moveToCourt, allCourts, t, view.ms, applyChanges, tournamentId, allSchedule]);
 
-  const timeSlotsByDate = useMemo(() => {
-    return dates.map(date => {
-      const dateSlots = schedule.filter(s => (s.scheduledDate || '') === date);
-      const times = [...new Set(dateSlots.map(s => s.scheduledTime))].sort();
-      const rows = times.map(time => ({
-        time,
-        slots: courts.map(court => dateSlots.find(s => s.scheduledTime === time && s.courtId === court.id) ?? null),
-      }));
-      return { date, rows };
-    });
-  }, [schedule, courts, dates]);
+  const scheduleDates = useMemo(() => [...new Set([...view.cfg.days.map(d => d.date), ...view.ms.filter(m => m.placed).map(m => m.placed!.date)])].sort(), [view]);
 
   return (
     <div className="space-y-6">
@@ -382,148 +448,21 @@ export default function ScheduleTab({ tournament, matches: allMatches, courts: a
             <p className="text-xs text-gray-400 mt-1">{t('admin.divisions.scheduleRange.hint')}</p>
           </fieldset>
         )}
-        <div className="flex gap-4 flex-wrap">
-          <div>
-            <label className="block text-sm text-gray-300 mb-1">{t('admin.tournamentDetail.scheduleTab.dateLabel')}</label>
-            <div className="flex items-center gap-2">
-              <select
-                className="input"
-                value={scheduleDate.split('-')[0] || ''}
-                onChange={e => { const [, m, d] = scheduleDate.split('-'); setScheduleDate(`${e.target.value}-${m || '01'}-${d || '01'}`); }}
-                aria-label={t('admin.tournamentDetail.scheduleTab.dateLabel')}
-              >
-                {[...Array(5)].map((_, i) => { const y = new Date().getFullYear() + i - 1; return <option key={y} value={y}>{y}</option>; })}
-              </select>
-              <select
-                className="input"
-                value={parseInt(scheduleDate.split('-')[1] || '1', 10).toString()}
-                onChange={e => { const [y, , d] = scheduleDate.split('-'); setScheduleDate(`${y}-${e.target.value.padStart(2, '0')}-${d || '01'}`); }}
-                aria-label={t('admin.tournamentDetail.scheduleTab.dateLabel')}
-              >
-                {[...Array(12)].map((_, i) => <option key={i + 1} value={i + 1}>{i + 1}</option>)}
-              </select>
-              <select
-                className="input"
-                value={parseInt(scheduleDate.split('-')[2] || '1', 10).toString()}
-                onChange={e => { const [y, m] = scheduleDate.split('-'); setScheduleDate(`${y}-${m}-${e.target.value.padStart(2, '0')}`); }}
-                aria-label={t('admin.tournamentDetail.scheduleTab.dateLabel')}
-              >
-                {[...Array(31)].map((_, i) => <option key={i + 1} value={i + 1}>{i + 1}</option>)}
-              </select>
-              <button type="button" className="btn px-3 py-2 text-sm" onClick={() => setScheduleDate(new Date().toISOString().split('T')[0])} aria-label={t('admin.tournamentDetail.scheduleTab.todayButton')}>{t('admin.tournamentDetail.scheduleTab.todayButton')}</button>
-            </div>
-          </div>
-          <div>
-            <label htmlFor="start-time" className="block text-sm text-gray-300 mb-1">{t('admin.tournamentDetail.scheduleTab.startTimeLabel')}</label>
-            <div className="flex items-center gap-1">
-              <select
-                className="input"
-                value={startTime.split(':')[0]}
-                onChange={e => setStartTime(`${e.target.value}:${startTime.split(':')[1]}`)}
-                aria-label={t('admin.tournamentDetail.scheduleTab.startTimeLabel')}
-              >
-                {[...Array(24)].map((_, i) => <option key={i} value={i.toString().padStart(2, '0')}>{i}:00</option>)}
-              </select>
-              <select
-                className="input"
-                value={startTime.split(':')[1]}
-                onChange={e => setStartTime(`${startTime.split(':')[0]}:${e.target.value}`)}
-                aria-label={t('admin.tournamentDetail.scheduleTab.startTimeLabel')}
-              >
-                {[0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55].map(m => <option key={m} value={m.toString().padStart(2, '0')}>{m}</option>)}
-              </select>
-            </div>
-          </div>
-          <div>
-            <label htmlFor="interval" className="block text-sm text-gray-300 mb-1">{t('admin.tournamentDetail.scheduleTab.intervalLabel')}</label>
-            <div className="flex items-center gap-1">
-              <select
-                id="interval"
-                className="input"
-                value={interval}
-                onChange={e => setInterval_(Number(e.target.value))}
-                aria-label={t('admin.tournamentDetail.scheduleTab.intervalLabel')}
-              >
-                {[10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 70, 80, 90, 100, 110, 120].map(m => <option key={m} value={m}>{m}</option>)}
-              </select>
-            </div>
-          </div>
-        </div>
-        <div className="flex gap-4 flex-wrap">
-          <div>
-            <label htmlFor="end-time" className="block text-sm text-gray-300 mb-1">{t('admin.tournamentDetail.scheduleTab.endTimeLabel')}</label>
-            <div className="flex items-center gap-1">
-              <select
-                className="input"
-                value={endTime.split(':')[0]}
-                onChange={e => setEndTime(`${e.target.value}:${endTime.split(':')[1]}`)}
-                aria-label={t('admin.tournamentDetail.scheduleTab.endTimeLabel')}
-              >
-                {[...Array(24)].map((_, i) => <option key={i} value={i.toString().padStart(2, '0')}>{i}:00</option>)}
-              </select>
-              <select
-                className="input"
-                value={endTime.split(':')[1]}
-                onChange={e => setEndTime(`${endTime.split(':')[0]}:${e.target.value}`)}
-                aria-label={t('admin.tournamentDetail.scheduleTab.endTimeLabel')}
-              >
-                {[0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55].map(m => <option key={m} value={m.toString().padStart(2, '0')}>{m}</option>)}
-              </select>
-            </div>
-          </div>
-          <div>
-            <label htmlFor="rest-interval" className="block text-sm text-gray-300 mb-1">{t('admin.tournamentDetail.scheduleTab.restIntervalLabel')}</label>
-            <div className="flex items-center gap-1">
-              <select
-                id="rest-interval"
-                className="input"
-                value={restOverride}
-                onChange={e => setRestOverride(e.target.value)}
-                aria-describedby="rest-interval-help"
-              >
-                <option value="">{t('admin.tournamentDetail.scheduleTab.restFromRules', { minutes: rulesRest })}</option>
-                {[0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 70, 80, 90, 100, 110, 120, 150, 180, 210, 240].map(m => <option key={m} value={String(m)}>{m}</option>)}
-              </select>
-            </div>
-            <p id="rest-interval-help" className="text-xs text-gray-400 mt-1 max-w-xs">{t('admin.tournamentDetail.scheduleTab.restIntervalHelp')}</p>
-          </div>
-          <div>
-            <label htmlFor="next-day-start" className="block text-sm text-gray-300 mb-1">{t('admin.tournamentDetail.scheduleTab.nextDayStartLabel')}</label>
-            <div className="flex items-center gap-1">
-              <select
-                className="input"
-                value={nextDayStartTime.split(':')[0]}
-                onChange={e => setNextDayStartTime(`${e.target.value}:${nextDayStartTime.split(':')[1]}`)}
-                aria-label={t('admin.tournamentDetail.scheduleTab.nextDayStartLabel')}
-              >
-                {[...Array(24)].map((_, i) => <option key={i} value={i.toString().padStart(2, '0')}>{i}:00</option>)}
-              </select>
-              <select
-                className="input"
-                value={nextDayStartTime.split(':')[1]}
-                onChange={e => setNextDayStartTime(`${nextDayStartTime.split(':')[0]}:${e.target.value}`)}
-                aria-label={t('admin.tournamentDetail.scheduleTab.nextDayStartLabel')}
-              >
-                {[0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55].map(m => <option key={m} value={m.toString().padStart(2, '0')}>{m}</option>)}
-              </select>
-            </div>
-          </div>
-        </div>
-        {/* 점심시간 / 휴식시간 */}
-        <div className="flex gap-4 flex-wrap">
-          <div>
-            <label className="block text-sm text-gray-300 mb-1">{t('admin.tournamentDetail.scheduleTab.breakStartLabel')}</label>
-            <input type="time" className="input" value={breakStart} onChange={e => setBreakStart(e.target.value)} aria-label={t('admin.tournamentDetail.scheduleTab.breakStartAriaLabel')} />
-          </div>
-          <div>
-            <label className="block text-sm text-gray-300 mb-1">{t('admin.tournamentDetail.scheduleTab.breakEndLabel')}</label>
-            <input type="time" className="input" value={breakEnd} onChange={e => setBreakEnd(e.target.value)} aria-label={t('admin.tournamentDetail.scheduleTab.breakEndAriaLabel')} />
-          </div>
-          {breakStart && breakEnd && (
-            <div className="flex items-end">
-              <span className="text-xs text-yellow-400 bg-yellow-900/30 rounded px-2 py-1">{t('admin.tournamentDetail.scheduleTab.breakPeriod', { start: breakStart, end: breakEnd })}</span>
-            </div>
-          )}
+        <ScheduleSettingsPanel draft={draft} onChange={updateDraft} courts={allCourts} fallbackDate={todayLocal}
+          {...(saveScheduleConfig ? { onSave: handleSaveConfig } : {})} saving={savingConfig} />
+        <div>
+          <label htmlFor="rest-interval" className="block text-sm text-gray-300 mb-1">{t('admin.tournamentDetail.scheduleTab.restIntervalLabel')}</label>
+          <select
+            id="rest-interval"
+            className="input"
+            value={restOverride}
+            onChange={e => setRestOverride(e.target.value)}
+            aria-describedby="rest-interval-help"
+          >
+            <option value="">{t('admin.tournamentDetail.scheduleTab.restFromRules', { minutes: rulesRest })}</option>
+            {[0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 70, 80, 90, 100, 110, 120, 150, 180, 210, 240].map(m => <option key={m} value={String(m)}>{m}</option>)}
+          </select>
+          <p id="rest-interval-help" className="text-xs text-gray-400 mt-1 max-w-xs">{t('admin.tournamentDetail.scheduleTab.restIntervalHelp')}</p>
         </div>
 
         <label className="flex items-center gap-2 text-sm text-gray-300 cursor-pointer">
@@ -531,19 +470,29 @@ export default function ScheduleTab({ tournament, matches: allMatches, courts: a
             type="checkbox"
             checked={onlyUnassigned}
             onChange={e => setOnlyUnassigned(e.target.checked)}
-            aria-label={t('admin.tournamentDetail.scheduleTab.onlyUnassigned')}
           />
           {t('admin.tournamentDetail.scheduleTab.onlyUnassigned')}
         </label>
+        <p className="text-xs text-gray-400">{t(`${KE}.generateHelp`)}</p>
         <button
           className="btn btn-accent"
           onClick={generateSchedule}
-          disabled={generating || courts.length === 0 || matches.length === 0}
-          aria-label={t('admin.tournamentDetail.scheduleTab.generateButton')}
+          disabled={generating || allCourts.length === 0 || matches.length === 0}
         >
           {generating ? t('admin.tournamentDetail.scheduleTab.generating') : t('admin.tournamentDetail.scheduleTab.generateButton')}
         </button>
-        {courts.length === 0 && <p className="text-gray-400 text-center">{t('admin.tournamentDetail.scheduleTab.noCourts')}</p>}
+        {allCourts.length === 0 && <p className="text-gray-400 text-center">{t('admin.tournamentDetail.scheduleTab.noCourts')}</p>}
+        {lastPlan && (
+          <section aria-labelledby="schedule-plan-result" className="bg-gray-800 rounded-lg p-3 space-y-1" role="status" aria-live="polite">
+            <h3 id="schedule-plan-result" className="font-bold">{t(`${KE}.result.title`, { count: lastPlan.count, unplaced: lastPlan.unscheduled.length })}</h3>
+            {lastPlan.unscheduled.length > 0 && (
+              <ul className="list-disc pl-5 text-sm text-yellow-200">
+                {lastPlan.unscheduled.map(u => { const x = reasonI18n(u.reason); return <li key={u.matchId}>{u.label}: {t(x.key, x.params)}</li>; })}
+              </ul>
+            )}
+            <p className="text-xs text-gray-400">{t(`${KE}.result.hint`)}</p>
+          </section>
+        )}
       </div>
 
       {/* 일괄 이동 / 코트 이동 */}
@@ -553,47 +502,35 @@ export default function ScheduleTab({ tournament, matches: allMatches, courts: a
           {/* 시간 일괄 이동 */}
           <div className="space-y-2 p-3 bg-gray-800 rounded-lg">
             <h3 className="text-sm font-bold text-gray-300">{t('admin.tournamentDetail.scheduleTab.timeShiftTitle')}</h3>
-            <div className="flex gap-2 items-end">
-              <div className="flex-1">
-                <label className="block text-xs text-gray-400 mb-1">{t('admin.tournamentDetail.scheduleTab.shiftMinutesLabel')}</label>
-                <input type="number" className="input w-full" value={shiftMinutes} onChange={e => setShiftMinutes(Number(e.target.value))} aria-label={t('admin.tournamentDetail.scheduleTab.shiftMinutesAriaLabel')} />
+            <div className="grid grid-cols-2 gap-2 items-end">
+              <div>
+                <label htmlFor="shift-minutes" className="block text-xs text-gray-400 mb-1">{t('admin.tournamentDetail.scheduleTab.shiftMinutesLabel')}</label>
+                <input id="shift-minutes" type="number" className="input w-full" value={shiftMinutes} onChange={e => setShiftMinutes(Number(e.target.value))} />
               </div>
-              <div className="flex-1">
-                <label className="block text-xs text-gray-400 mb-1">{t('admin.tournamentDetail.scheduleTab.courtFilterLabel')}</label>
-                <select className="input w-full" value={shiftCourtId} onChange={e => setShiftCourtId(e.target.value)} aria-label={t('admin.tournamentDetail.scheduleTab.courtFilterAriaLabel')}>
+              <div>
+                <label htmlFor="shift-court" className="block text-xs text-gray-400 mb-1">{t('admin.tournamentDetail.scheduleTab.courtFilterLabel')}</label>
+                <select id="shift-court" className="input w-full" value={shiftCourtId} onChange={e => setShiftCourtId(e.target.value)}>
                   <option value="">{t('admin.tournamentDetail.scheduleTab.allCourts')}</option>
-                  {courts.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+                  {allCourts.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
                 </select>
               </div>
+              <div>
+                <label htmlFor="shift-date" className="block text-xs text-gray-400 mb-1">{t(`${KE}.shiftDate`)}</label>
+                <select id="shift-date" className="input w-full" value={shiftDate} onChange={e => setShiftDate(e.target.value)}>
+                  <option value="">{t(`${KE}.allDates`)}</option>
+                  {scheduleDates.map(d => <option key={d} value={d}>{d}</option>)}
+                </select>
+              </div>
+              <div>
+                <label htmlFor="shift-after" className="block text-xs text-gray-400 mb-1">{t(`${KE}.shiftAfter`)}</label>
+                <input id="shift-after" type="time" step={300} className="input w-full" value={shiftAfter} onChange={e => setShiftAfter(e.target.value)} />
+              </div>
             </div>
-            <div className="flex gap-2">
-              <button className="btn btn-secondary flex-1 text-sm" style={{ minHeight: '44px' }}
-                onClick={async () => {
-                  const target = matches.filter(m => m.scheduledTime && (!shiftCourtId || m.courtId === shiftCourtId));
-                  if (target.length === 0) return;
-                  if (!await showConfirm({ message: t('admin.tournamentDetail.scheduleTab.shiftConfirm', { count: target.length, minutes: shiftMinutes }) })) return;
-                  const shiftResults: WriteResult[] = [];
-                  for (const m of target) {
-                    const [h, min] = (m.scheduledTime || '00:00').split(':').map(Number);
-                    let total = h * 60 + min + shiftMinutes;
-                    let ds = 0;
-                    while (total < 0) { total += 1440; ds--; }
-                    while (total >= 1440) { total -= 1440; ds++; }
-                    const newTime = `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`;
-                    const newDate = ds !== 0 && m.scheduledDate ? (() => { const d = new Date(m.scheduledDate!); d.setDate(d.getDate() + ds); return d.toISOString().split('T')[0]; })() : m.scheduledDate;
-                    shiftResults.push(await updateMatch(m.id, { scheduledTime: newTime, ...(newDate ? { scheduledDate: newDate } : {}) }));
-                  }
-                  notifyWriteOutcome(combineWriteResults(shiftResults), t, shiftMinutes > 0
-                    ? t('admin.tournamentDetail.scheduleTab.shiftCompleteForward', { count: target.length, minutes: shiftMinutes })
-                    : t('admin.tournamentDetail.scheduleTab.shiftCompleteBackward', { count: target.length, minutes: -shiftMinutes }));
-                }}
-                aria-label={t('admin.tournamentDetail.scheduleTab.shiftAriaLabel', { minutes: shiftMinutes })}
-              >
-                {shiftMinutes > 0
-                  ? t('admin.tournamentDetail.scheduleTab.shiftForward', { minutes: shiftMinutes })
-                  : t('admin.tournamentDetail.scheduleTab.shiftBackward', { minutes: -shiftMinutes })}
-              </button>
-            </div>
+            <button className="btn btn-secondary w-full text-sm" style={{ minHeight: '44px' }} onClick={() => { void handleBulkShift(); }} disabled={!shiftMinutes}>
+              {shiftMinutes > 0
+                ? t('admin.tournamentDetail.scheduleTab.shiftForward', { minutes: shiftMinutes })
+                : t('admin.tournamentDetail.scheduleTab.shiftBackward', { minutes: -shiftMinutes })}
+            </button>
           </div>
 
           {/* 코트 이동 */}
@@ -601,35 +538,23 @@ export default function ScheduleTab({ tournament, matches: allMatches, courts: a
             <h3 className="text-sm font-bold text-gray-300">{t('admin.tournamentDetail.scheduleTab.courtMoveTitle')}</h3>
             <div className="flex gap-2">
               <div className="flex-1">
-                <label className="block text-xs text-gray-400 mb-1">{t('admin.tournamentDetail.scheduleTab.fromCourtLabel')}</label>
-                <select className="input w-full" value={moveFromCourt} onChange={e => setMoveFromCourt(e.target.value)} aria-label={t('admin.tournamentDetail.scheduleTab.fromCourtAriaLabel')}>
+                <label htmlFor="court-move-from" className="block text-xs text-gray-400 mb-1">{t('admin.tournamentDetail.scheduleTab.fromCourtLabel')}</label>
+                <select id="court-move-from" className="input w-full" value={moveFromCourt} onChange={e => setMoveFromCourt(e.target.value)}>
                   <option value="">{t('admin.tournamentDetail.scheduleTab.selectOption')}</option>
                   {courts.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
                 </select>
               </div>
               <div className="flex-1">
-                <label className="block text-xs text-gray-400 mb-1">{t('admin.tournamentDetail.scheduleTab.toCourtLabel')}</label>
-                <select className="input w-full" value={moveToCourt} onChange={e => setMoveToCourt(e.target.value)} aria-label={t('admin.tournamentDetail.scheduleTab.toCourtAriaLabel')}>
+                <label htmlFor="court-move-to" className="block text-xs text-gray-400 mb-1">{t('admin.tournamentDetail.scheduleTab.toCourtLabel')}</label>
+                <select id="court-move-to" className="input w-full" value={moveToCourt} onChange={e => setMoveToCourt(e.target.value)}>
                   <option value="">{t('admin.tournamentDetail.scheduleTab.selectOption')}</option>
-                  {courts.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+                  {allCourts.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
                 </select>
               </div>
             </div>
             <button className="btn btn-secondary w-full text-sm" style={{ minHeight: '44px' }}
               disabled={!moveFromCourt || !moveToCourt || moveFromCourt === moveToCourt}
-              onClick={async () => {
-                const target = matches.filter(m => m.courtId === moveFromCourt);
-                if (target.length === 0) { showWarning(t('admin.tournamentDetail.scheduleTab.noMatchesToMove')); return; }
-                const toName = courts.find(c => c.id === moveToCourt)?.name || '';
-                if (!await showConfirm({ message: t('admin.tournamentDetail.scheduleTab.courtMoveConfirm', { count: target.length, court: toName }) })) return;
-                const moveResults: WriteResult[] = [];
-                for (const m of target) {
-                  moveResults.push(await updateMatch(m.id, { courtId: moveToCourt, courtName: toName }));
-                }
-                notifyWriteOutcome(combineWriteResults(moveResults), t, t('admin.tournamentDetail.scheduleTab.courtMoveComplete', { count: target.length }));
-                setMoveFromCourt(''); setMoveToCourt('');
-              }}
-              aria-label={t('admin.tournamentDetail.scheduleTab.courtMoveAriaLabel')}
+              onClick={() => { void handleCourtMove(); }}
             >
               {t('admin.tournamentDetail.scheduleTab.courtMoveButton')}
             </button>
@@ -637,56 +562,18 @@ export default function ScheduleTab({ tournament, matches: allMatches, courts: a
         </div>
       </div>
 
-      {timeSlotsByDate.length > 0 && timeSlotsByDate.some(d => d.rows.length > 0) && (
-        <div className="card overflow-x-auto">
-          <h2 className="text-xl font-bold mb-4 text-center">{t('admin.tournamentDetail.scheduleTab.scheduleGridTitle')}</h2>
-          {timeSlotsByDate.map(({ date, rows }) => {
-            if (rows.length === 0) return null;
-            return (
-              <div key={date || 'no-date'} className="mb-6">
-                {hasMultipleDates && (
-                  <h3 className="text-lg font-bold text-yellow-400 mb-2">
-                    {date || t('admin.tournamentDetail.scheduleTab.dateUnspecified')}
-                  </h3>
-                )}
-                <table className="w-full border-collapse mb-4" aria-label={t('admin.tournamentDetail.scheduleTab.scheduleGridTitle') + (date ? ` - ${date}` : '')}>
-                  <thead>
-                    <tr>
-                      {hasMultipleDates && <th scope="col" className="border border-gray-600 p-3 text-left bg-gray-800">{t('admin.tournamentDetail.scheduleTab.dateColumnHeader')}</th>}
-                      <th scope="col" className="border border-gray-600 p-3 text-left bg-gray-800">{t('admin.tournamentDetail.scheduleTab.timeColumnHeader')}</th>
-                      {courts.map(c => (
-                        <th scope="col" key={c.id} className="border border-gray-600 p-3 text-center bg-gray-800">{c.name}</th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {rows.map(row => (
-                      <tr key={row.time}>
-                        {hasMultipleDates && <td className="border border-gray-600 p-3 text-sm text-gray-400">{date || '-'}</td>}
-                        <td className="border border-gray-600 p-3 font-semibold text-cyan-400">{row.time}</td>
-                        {row.slots.map((slot, i) => (
-                          <td key={i} className="border border-gray-600 p-3 text-center">
-                            {slot ? (
-                              <div>
-                                <p className="font-semibold text-sm">{slot.label}</p>
-                                <span className={`inline-block mt-1 px-2 py-0.5 rounded text-xs font-bold ${STATUS_COLORS[slot.status]}`}>
-                                  {STATUS_ICONS[slot.status]} {t(STATUS_LABEL_KEYS[slot.status])}
-                                </span>
-                              </div>
-                            ) : (
-                              <span className="text-gray-400">-</span>
-                            )}
-                          </td>
-                        ))}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            );
-          })}
-        </div>
-      )}
+      <ScheduleGridEditor
+        cfg={view.cfg}
+        ms={view.ms}
+        issues={issues}
+        now={nowAbs}
+        explanations={lastPlan?.explanations}
+        applyChanges={applyChanges}
+        undoLabel={undoStack.length ? undoStack[undoStack.length - 1].label : null}
+        onUndo={handleUndo}
+        groupName={groupName}
+        roundText={roundText}
+      />
 
       {/* Manual schedule editing */}
       {matches.length > 0 && (
@@ -791,7 +678,7 @@ export default function ScheduleTab({ tournament, matches: allMatches, courts: a
                         aria-label={`${matchLabel} ${t('admin.tournamentDetail.scheduleTab.courtLabel')}`}
                       >
                         <option value="">{t('admin.tournamentDetail.bracketTab.refereeUnassigned')}</option>
-                        {courts.map(c => (
+                        {allCourts.map(c => (
                           <option key={c.id} value={c.id}>{c.name}</option>
                         ))}
                       </select>

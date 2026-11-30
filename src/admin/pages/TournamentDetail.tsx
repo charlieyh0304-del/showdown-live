@@ -596,6 +596,9 @@ export default function TournamentDetail() {
             participantCount={isTeamType ? s.teams.length : s.players.length}
             teams={teams}
             divisionId={sc.multi ? sc.did : null}
+            tournamentId={id!}
+            writePaths={writeRootPaths}
+            saveScheduleConfig={cfg => updateTournament({ scheduleConfig: cfg })}
           />
         )}
         {activeTab === 'status' && (

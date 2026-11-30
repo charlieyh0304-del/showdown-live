@@ -17,7 +17,7 @@ export const GLOBAL_AUDIT_KEY = "_global";
 export const READ_TOOLS: ReadonlySet<string> = new Set([
   "list_tournaments", "get_tournament", "list_players", "list_matches", "list_courts", "list_referees",
   "get_schedule", "list_teams", "get_tournament_rankings", "get_stage_flow", "list_advancement_conflicts", "list_audit_log",
-  "list_divisions",
+  "list_divisions", "explain_schedule",
 ]);
 
 export function isWriteTool(name: string): boolean {
